@@ -200,17 +200,13 @@ function renderStatus(status) {
     state.aiConnected = Boolean(status?.connected);
     button.classList.remove("checking", "ok", "warn", "fail");
     if (status?.connected) {
-        button.classList.add(status.has_matching_model ? "ok" : "warn");
-        button.textContent = `IA · ${status.model || "modelo"}`;
-        const models = [
-            ...(status.loaded_models || []).map((name) => `${name} (carregado)`),
-            ...(status.downloaded_count ? [`${status.downloaded_count} baixado(s)`] : []),
-        ];
-        button.title = models.join("\n") || "LM Studio conectado";
+        button.classList.add(status.models_total ? "ok" : "warn");
+        button.textContent = `${status.provider || "IA"} · ${status.model || "sem modelo"}`;
+        button.title = (status.models || []).join("\n") || "nenhum modelo neste provedor";
     } else {
         button.classList.add("fail");
         button.textContent = "IA offline";
-        button.title = status?.error || "LM Studio inacessível";
+        button.title = status?.error || "provedor de IA inacessível";
     }
     updateChatState();
 }
@@ -224,6 +220,167 @@ async function loadStatus() {
     } catch (error) {
         renderStatus({ connected: false, error: error.message });
     }
+}
+
+/* ------------------------------------------------------- seletor de IA */
+
+const ia = { painel: null, escolhido: "", sonda: null, ocupado: false, digitado: "" };
+
+function linhaDe(pid) {
+    return (ia.painel?.provedores || []).find(p => p.id === pid) || null;
+}
+
+/* O status que conhece os modelos de um provedor: o efetivo é o ativo; os outros
+   só depois de sondar. null é "ainda não sei", nunca "não tem". */
+function fonteDe(pid) {
+    if (!ia.painel) return null;
+    if (pid === ia.painel.ativo) return ia.painel.efetivo || null;
+    return ia.sonda && ia.sonda.provider === pid ? ia.sonda : null;
+}
+
+function modelosDe(pid) {
+    const modelos = (fonteDe(pid)?.models || []).slice();
+    const salvo = linhaDe(pid)?.modelo || "";
+    if (salvo && !modelos.includes(salvo)) modelos.unshift(salvo);
+    return modelos;
+}
+
+function opcao(texto, valor) {
+    const item = document.createElement("option");
+    item.textContent = texto;
+    item.value = valor;
+    return item;
+}
+
+/* Opção de <datalist>: só o valor, senão o navegador mostra "rótulo (valor)". */
+function sugestao(valor) {
+    const item = document.createElement("option");
+    item.value = valor;
+    return item;
+}
+
+function renderIA() {
+    const sel = $("#ai-provider");
+    const campo = $("#ai-model");
+    const lista = $("#ai-model-list");
+    if (!sel || !campo || !lista || !ia.painel) return;
+    const pid = ia.escolhido || ia.painel.ativo;
+    const linha = linhaDe(pid) || {};
+    const fonte = fonteDe(pid);
+
+    sel.replaceChildren(...(ia.painel.provedores || []).map(p =>
+        opcao(`${p.nome}${p.id === ia.painel.ativo ? " · ativo" : ""}`, p.id)));
+    sel.value = pid;
+
+    /* O modelo é um campo livre com sugestões: um provedor de nuvem anuncia
+       centenas de modelos e um `<select>` de dez não é escolha nenhuma. O que não
+       sabemos ainda vira placeholder, nunca uma lista inventada. */
+    const modelos = modelosDe(pid);
+    campo.placeholder = !fonte
+        ? "descobrindo..."
+        : !fonte.connected
+            ? (linha.tipo === "cli" ? "CLI indisponível" : "servidor inacessível")
+            : !modelos.length
+                ? "nenhum modelo baixado"
+                : `${modelos.length} modelos`;
+    campo.value = ia.digitado || linha.modelo || "";
+    /* Livre para digitar assim que a sonda respondeu — inclusive quando ela falhou:
+       num servidor que exige token o roster não aparece, mas o nome do modelo é sabido. */
+    campo.disabled = !fonte;
+    lista.replaceChildren(...modelos.map(sugestao));
+
+    const env = linha.api_key_env || "";
+    const token = $("#ai-token");
+    token.classList.remove("on", "off");
+    if (!env) {
+        token.textContent = "sem token";
+    } else {
+        token.textContent = `${env} ${linha.token_definido ? "definido" : "vazio"}`;
+        token.classList.add(linha.token_definido ? "on" : "off");
+    }
+    const aviso = ia.painel.aviso || "";
+    if (aviso) {
+        token.textContent = "ambiente fixa o provedor";
+        token.classList.add("off");
+    }
+    token.title = aviso || fonte?.error || `endpoint: ${linha.base_url || (linha.comando || []).join(" ") || "—"}`;
+
+    atualizarAplicar();
+}
+
+function atualizarAplicar() {
+    const campo = $("#ai-model");
+    const aplicar = $("#ai-apply");
+    if (!campo || !aplicar || !ia.painel) return;
+    const pid = ia.escolhido || ia.painel.ativo;
+    const linha = linhaDe(pid) || {};
+    aplicar.disabled = ia.ocupado || (pid === ia.painel.ativo && (campo.value || "") === (linha.modelo || ""));
+    aplicar.textContent = ia.ocupado ? "Aplicando..." : "Aplicar";
+}
+
+async function carregarPainelIA() {
+    try {
+        ia.painel = await api("/api/ai/provedores");
+        ia.escolhido = ia.painel.ativo;
+        ia.sonda = null;
+        ia.digitado = "";
+        renderIA();
+    } catch (error) {
+        $("#ai-token").textContent = "IA indisponível";
+        $("#ai-token").title = error.message;
+    }
+}
+
+async function sondaProvedor(pid) {
+    ia.sonda = null;
+    try {
+        const dados = await api(`/api/ai/provedores?probe=${encodeURIComponent(pid)}`);
+        if (ia.escolhido === pid) {
+            ia.sonda = dados.probe;
+            renderIA();
+        }
+    } catch {
+        if (ia.escolhido === pid) renderIA();
+    }
+}
+
+async function aplicarIA() {
+    const pid = ia.escolhido;
+    const modelo = $("#ai-model").value || "";
+    ia.ocupado = true;
+    renderIA();
+    try {
+        ia.painel = await api("/api/ai/provedor", { method: "POST", body: { provider: pid, modelo } });
+        ia.sonda = null;
+        ia.digitado = "";
+        $("#chat-messages").innerHTML = "";
+        await loadStatus();
+        toast(ia.painel.aviso ? "escolha salva, ambiente manda" : `IA: ${pid} · ${modelo || "modelo padrão"}`,
+              ia.painel.aviso ? "warn" : "ok");
+    } catch (error) {
+        toast(error.message, "error");
+    } finally {
+        ia.ocupado = false;
+        renderIA();
+    }
+}
+
+function ligarSeletorIA() {
+    $("#ai-provider")?.addEventListener("change", (evento) => {
+        ia.escolhido = evento.target.value;
+        ia.digitado = "";
+        renderIA();
+        if (!fonteDe(ia.escolhido)) sondaProvedor(ia.escolhido);
+    });
+    $("#ai-model")?.addEventListener("input", (evento) => {
+        ia.digitado = evento.target.value;
+        atualizarAplicar();
+    });
+    $("#ai-apply")?.addEventListener("click", aplicarIA);
+    $("#ai-status")?.addEventListener("click", () => {
+        activateRightTab("ai");
+        $("#ai-provider")?.focus();
+    });
 }
 
 function updateChatState() {
@@ -280,6 +437,9 @@ function handleWS(data) {
         if (data.project_id === state.projectId) {
             $("#chat-messages").innerHTML = "";
         }
+    } else if (data.type === "ai_provedor") {
+        $("#chat-messages").innerHTML = "";
+        carregarPainelIA();
     }
 }
 
@@ -1665,10 +1825,10 @@ function handleAgentEvent(event) {
         appendAssistant(event.text);
         if (event.duration) appendChatMessage(`turno: ${event.duration}s`, "tool");
         loading?.remove();
-    } else if (event.kind === "loading") {
+    } else if (event.kind === "waiting") {
         const target = loading || appendChatMessage("", "loading");
         target.id = "chat-loading";
-        target.textContent = `carregando modelo · ${event.progress ?? 0}%`;
+        target.textContent = `modelo pensando · ${event.segundos ?? 0}s · rodada ${event.rodada ?? 1}`;
     } else if (event.kind === "error") {
         appendChatMessage(event.text || "Erro", "error");
         loading?.remove();
@@ -2535,8 +2695,10 @@ function bindEvents() {
 
 async function init() {
     bindEvents();
+    ligarSeletorIA();
     connectWS();
     loadStatus();
+    carregarPainelIA();
     await Promise.allSettled([loadSkills(), loadUploads()]);
     try {
         await loadProjects();

@@ -11,7 +11,7 @@ import time
 import pytest
 
 from conftest import MEDIA, requires_media
-from editor_project import (
+from engine.editor_project import (
     ProjectError,
     add_clip,
     add_subtitle_clip,
@@ -19,7 +19,7 @@ from editor_project import (
     new_project,
     project_duration,
 )
-from editor_render import (
+from engine.editor_render import (
     RenderError,
     RenderCancelled,
     RenderManager,

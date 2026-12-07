@@ -18,11 +18,13 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.templating import Jinja2Templates
 
-import editor_analysis
-import editor_skills
-import timeline_agent
-from agent import agent_status
-from editor_project import (
+from engine import agent
+from engine import ai_provedores
+from engine import editor_analysis
+from engine import editor_skills
+from engine import llm
+from engine import timeline_agent
+from engine.editor_project import (
     ProjectError,
     STORE,
     has_errors,
@@ -30,8 +32,8 @@ from editor_project import (
     project_view,
     validate_project,
 )
-from editor_render import MANAGER, RenderError, validate_render
-from youtube_editor_tools import OUTPUT_DIR
+from engine.editor_render import MANAGER, RenderError, validate_render
+from engine.youtube_editor_tools import OUTPUT_DIR
 
 
 router = APIRouter()
@@ -140,7 +142,7 @@ async def editor_page(request: Request):
 
 @router.get("/api/editor/status")
 async def editor_status():
-    status = await agent_status()
+    status = await agent.agent_status()
     status["skills"] = len(editor_skills.list_skills())
     return status
 
@@ -428,6 +430,87 @@ async def get_skill(name: str):
         return editor_skills.load_skill(name)
     except ProjectError as e:
         raise _handle(e)
+
+
+# ---------------------------------------------------------------------- IA
+
+
+def _painel_ai(probe: str = "") -> dict:
+    """
+    O que o seletor da página precisa: os provedores salvos e o efetivo agora.
+
+    `efetivo` vem de `llm.status()`, que fala com o servidor apontado — é ele que
+    diz se o provedor escolhido está de pé e quais modelos ele tem. `probe` é um
+    segundo provedor consultado sem trocar de nada: a página precisa do roster
+    dele para oferecer o modelo *antes* de aplicá-lo. Os dois status pedem o roster
+    inteiro (`limite_modelos=0`): o `opencode models` anuncia centenas de modelos e um
+    corte em dez seria uma lista falsa. O token nunca sai daqui:
+    `resumo()` traz `token_definido` e o nome da variável, não o valor.
+    """
+    painel = {
+        "ativo": ai_provedores.id_ativo(),
+        "provedores": ai_provedores.resumo(),
+        "efetivo": llm.status(limite_modelos=0),
+    }
+    if probe:
+        todos = ai_provedores.listar()
+        if probe not in todos:
+            raise ai_provedores.ProvedorError(
+                f"Provedor {probe!r} não existe. Disponíveis: {', '.join(sorted(todos))}."
+            )
+        painel["probe"] = llm.status(todos[probe], limite_modelos=0)
+    return painel
+
+
+@router.get("/api/ai/provedores")
+async def get_provedores(probe: str = ""):
+    try:
+        return await asyncio.to_thread(_painel_ai, probe.strip())
+    except ai_provedores.ProvedorError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/api/ai/provedor")
+async def apontar_provedor(request: Request):
+    """
+    Aponta o ClipMind para outro provedor (e modelo) sem reiniciar o servidor.
+
+    A conversa em andamento é descartada: a resposta anterior veio de outro
+    modelo, e misturar os dois faz o agente ver edições que não fez.
+    """
+    body = await _corpo(request)
+    inesperados = set(body) - {"provider", "modelo", "timeout"}
+    if inesperados:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Campo inesperado na escolha de IA: {sorted(inesperados)[0]}",
+        )
+    pid = str(body.get("provider") or "").strip()
+    if not pid:
+        raise HTTPException(
+            status_code=400,
+            detail='Informe o provedor, ex.: {"provider": "lmstudio", "modelo": "qwen/qwen3.8-27b"}',
+        )
+    try:
+        ai_provedores.definir_ativo(
+            pid,
+            modelo=str(body.get("modelo") or "").strip(),
+            timeout=body.get("timeout", ""),
+        )
+    except ai_provedores.ProvedorError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    timeline_agent.reset_chat()
+    agent.reset_chat()
+    painel = await asyncio.to_thread(_painel_ai)
+    if painel["efetivo"].get("provider") != pid:
+        painel["aviso"] = (
+            f"A escolha foi salva, mas o processo segue em "
+            f"{painel['efetivo'].get('provider')!r} porque a variável de ambiente "
+            "CLIPMIND_AI_PROVIDER tem prioridade sobre o arquivo."
+        )
+    await _emit({"type": "ai_provedor", "provider": pid, "model": str(body.get("modelo") or "")})
+    return painel
 
 
 @router.post("/api/editor/projects/{project_id}/chat")

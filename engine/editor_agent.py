@@ -6,11 +6,10 @@ Reaproveita agent.py, a mesma camada de IA usada pela interface web
 """
 
 import asyncio
-import sys
 
-from agent import (
+from engine import ai_provedores
+from engine.agent import (
     AgentError,
-    MODEL_NAME,
     TOOLS,
     agent_status,
     run_agent_turn,
@@ -24,7 +23,7 @@ def exibir_ajuda() -> None:
     print("=" * 60)
     print("\nComandos disponíveis:")
     print("  ajuda  - Mostra esta mensagem de ajuda")
-    print("  status - Mostra a conexão com o LM Studio")
+    print("  status - Mostra o provedor de IA ativo")
     print("  sair   - Encerra o programa")
     print("  exit   - Encerra o programa")
     print("  quit   - Encerra o programa")
@@ -53,8 +52,8 @@ async def mostrar_evento(event: dict) -> None:
         if len(resultado) > 300:
             resultado = resultado[:300] + "..."
         print(f"  [resultado] {resultado}")
-    elif kind == "loading":
-        print(f"  [carregando modelo] {event.get('progress')}%", end="\r")
+    elif kind == "waiting":
+        print(f"  [modelo pensando] {event.get('segundos')}s", end="\r")
     elif kind == "error":
         print(f"  [erro] {event.get('text')}")
 
@@ -67,35 +66,35 @@ async def turno_usuario(texto: str) -> None:
 
 
 async def mostrar_status() -> None:
-    """Mostra o estado da conexão com o LM Studio."""
-    status = await agent_status()
-    if status.get("connected"):
-        print(f"\nLM Studio acessível. Modelo configurado: {status['model']}")
-        print(f"Carregados: {status.get('loaded_models') or 'nenhum'}")
-        if not status.get("has_matching_model"):
-            print("Ajuste com: set CLIPMIND_MODEL=<nome do modelo>")
+    """Mostra o provedor ativo, o modelo e o caminho de conserto quando falha."""
+    try:
+        status = await agent_status()
+    except ai_provedores.ProvedorError as e:
+        print(f"\n{e}\n\nAjuste com: python -m engine.ai_provedores --listar\n")
+        return
+    alvo = " ".join(status.get("comando") or []) or status.get("base_url") or "(sem endereço)"
+    env = status.get("auth_env") or "(sem variável)"
+    print(f"\nProvedor: {status['provider']} — {status['provider_nome']} em {alvo}")
+    if not status.get("connected"):
+        print(f"Inacessível: {status.get('error')}")
+    elif not status.get("models_total"):
+        print("Nenhum modelo à vista. Aponte um com: python -m engine.ai_provedores "
+              f"--usar {status['provider']} --modelo <id>")
     else:
-        print(f"\nLM Studio inacessível: {status.get('error')}")
+        print(f"Modelo: {status['model']} ({status['models_total']} disponíveis)")
+    print(f"Token: {'lido de ' + env if status.get('auth') else 'não definido em ' + env}")
     print()
 
 
 async def principal() -> None:
     """Loop principal do agente de edição."""
+    ai_provedores.console_utf8()
     print("\n" + "=" * 60)
     print("  CLIPMIND - Editor de Vídeo Inteligente")
-    print("  Powered by LM Studio + FFmpeg")
+    print("  FFmpeg + provedor de IA local")
     print("=" * 60)
-    print(f"\nModelo configurado: {MODEL_NAME}")
     print(f"Ferramentas: {len(TOOLS)} registradas (digite 'ajuda' para exemplos)\n")
-
-    status = await agent_status()
-    if not status.get("connected"):
-        print("AVISO: LM Studio não acessível no início.")
-        print("       Abra o LM Studio e inicie o servidor (aba Developer),")
-        print("       ou digite 'status' para testar de novo.\n")
-    elif not status.get("has_matching_model"):
-        print(f"AVISO: modelo '{MODEL_NAME}' não encontrado. Digite 'status'.\n")
-
+    await mostrar_status()
     exibir_ajuda()
     print('Digite "ajuda" para ver exemplos, "sair" para encerrar.\n')
 

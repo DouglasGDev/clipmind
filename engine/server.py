@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
 
-from youtube_editor_tools import (
+from engine.youtube_editor_tools import (
     TOOL_SPECS,
     OUTPUT_DIR,
     add_music,
@@ -48,8 +48,8 @@ from youtube_editor_tools import (
     resize_for_shorts,
     rotate_video,
 )
-from agent import AgentError, agent_status, reset_chat, run_agent_turn
-import editor_api
+from engine.agent import AgentError, agent_status, reset_chat, run_agent_turn
+from engine import editor_api
 
 
 app = FastAPI(title="ClipMind - Editor de Vídeo com IA")

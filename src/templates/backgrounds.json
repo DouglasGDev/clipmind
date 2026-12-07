@@ -1,0 +1,35 @@
+{
+  "aurora": {
+    "label": "Aurora",
+    "base": ["#050b14", "#0c1b2a"],
+    "angulo": 165,
+    "manchas": [
+      {"cor": "#1b7f9e", "opacidade": 0.55, "x": 24, "y": 26, "raio": 72, "orbita": 8, "periodo": 11, "fase": 0},
+      {"cor": "#4b3fa0", "opacidade": 0.42, "x": 78, "y": 64, "raio": 60, "orbita": 6, "periodo": 16, "fase": 2.1}
+    ],
+    "scrim": 0.14,
+    "vinheta": 0.42
+  },
+  "brasa": {
+    "label": "Brasa",
+    "base": ["#120705", "#2a1108"],
+    "angulo": 155,
+    "manchas": [
+      {"cor": "#c25a1c", "opacidade": 0.5, "x": 70, "y": 30, "raio": 66, "orbita": 7, "periodo": 9, "fase": 0.6},
+      {"cor": "#7a1f3c", "opacidade": 0.45, "x": 26, "y": 70, "raio": 58, "orbita": 9, "periodo": 14, "fase": 3.3}
+    ],
+    "scrim": 0.16,
+    "vinheta": 0.45
+  },
+  "floresta": {
+    "label": "Floresta",
+    "base": ["#04100c", "#0c2118"],
+    "angulo": 172,
+    "manchas": [
+      {"cor": "#1f8a70", "opacidade": 0.5, "x": 30, "y": 70, "raio": 70, "orbita": 6, "periodo": 13, "fase": 1.1},
+      {"cor": "#2b5fa8", "opacidade": 0.38, "x": 74, "y": 24, "raio": 56, "orbita": 8, "periodo": 10, "fase": 4.2}
+    ],
+    "scrim": 0.14,
+    "vinheta": 0.4
+  }
+}

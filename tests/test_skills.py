@@ -18,9 +18,10 @@ from pathlib import Path
 
 import pytest
 
-import editor_skills
-import timeline_agent
-from editor_project import ProjectError
+from engine import editor_skills
+from engine import skills_install
+from engine import timeline_agent
+from engine.editor_project import ProjectError
 
 RAIZ = Path(__file__).resolve().parents[1]
 SKILLS = RAIZ / "skills"
@@ -564,3 +565,47 @@ def test_choose_skills_usa_substring_e_pode_casar_por_acidente():
 
 def test_choose_skills_limite_zero_devolve_vazio():
     assert editor_skills.choose_skills("podcast", limit=0) == []
+
+
+# --------------------------------------------------- cópias instaladas do catálogo
+
+ESPELHOS = [RAIZ / ".claude" / "skills", RAIZ / ".agents" / "skills"]
+
+
+@pytest.mark.parametrize("nome", SKILLS_INSTALADAS)
+@pytest.mark.parametrize(
+    "espelho", ESPELHOS, ids=[str(p.relative_to(RAIZ)) for p in ESPELHOS]
+)
+def test_cada_skill_local_esta_instalada_e_identica_na_copia(espelho, nome):
+    """
+    O agente externo lê a cópia instalada, não ``./skills``.
+
+    Sem a cópia, a skill não existe para OpenCode, Codex, Cursor nem Claude
+    Code. O teste anterior iterava sobre o que havia no espelho e dava
+    ``continue`` no que faltava: 21 das 23 skills estavam ausentes dos dois
+    lados e o gate passava verde, mentindo sobre o catálogo que o modelo lê.
+    Aqui cada (espelho, skill) é um caso, então a falha nomeia exatamente a
+    pasta fora do ar.
+    """
+    original = SKILLS / nome / "SKILL.md"
+    copia = espelho / nome / "SKILL.md"
+    assert copia.is_file(), (
+        f"{nome} não está em {espelho.relative_to(RAIZ)} — rode "
+        "`python -m engine.skills_install`"
+    )
+    assert copia.read_bytes() == original.read_bytes(), (
+        f"{nome} diverge entre {original.relative_to(RAIZ)} e "
+        f"{copia.relative_to(RAIZ)} — edite a fonte e reinstale, não a cópia"
+    )
+
+
+def test_o_instalador_nao_aponta_pendencia_no_repositorio():
+    """
+    O mesmo relatório que o gate de linha de comando vê, medido na árvore real.
+
+    Sem isso, o instalador poderia divergir do teste: um dos dois daria verde
+    para um espelho incompleto.
+    """
+    resultado = skills_install.verificar(RAIZ)
+    assert resultado["skills"] == len(SKILLS_INSTALADAS)
+    assert resultado["ok"], f"pastas fora do ar: {resultado['pendentes']}"

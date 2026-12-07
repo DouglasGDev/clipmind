@@ -13,8 +13,8 @@ import pytest
 
 from conftest import MEDIA, requires_media
 
-import editor_project as ep
-import timeline_agent
+from engine import editor_project as ep
+from engine import timeline_agent
 from test_timeline_agent import _por_nome, _projeto, _resposta
 
 

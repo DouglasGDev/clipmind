@@ -17,7 +17,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
-from editor_project import (
+from engine.editor_project import (
     ProjectError,
     clip_duration,
     format_timecode,

@@ -5,6 +5,13 @@ repositório hoje; nada é prometido como pronto sem teste que comprove.
 
 Data da auditoria: 2026-10-24. Atualizada em 2026-10-25 com a análise de conteúdo.
 
+> **Ressalva (2026-12).** Este arquivo é a trilha do editor clássico. Desde a
+> auditoria o Remotion virou o núcleo do produto — composições, presets de
+> entrega e render saem de `src/` e `scripts/render.ts`, e o que está aqui ficou
+> como o motor de timeline não destrutiva e o render FFmpeg para o que o CSS não
+> faz. O estado atual do conjunto está em [ARQUITETURA.md](ARQUITETURA.md) e em
+> [PROGRESSO.md](PROGRESSO.md).
+
 ---
 
 ## 1. Auditoria do estado atual
@@ -14,7 +21,7 @@ Data da auditoria: 2026-10-24. Atualizada em 2026-10-25 com a análise de conte�
 | Área | Implementação | Evidência |
 | --- | --- | --- |
 | Modelo de projeto | JSON versionado (`schema`), escrita atômica, autosave, 30 snapshots por projeto, lixeira na exclusão | `editor_project.py` (`ProjectStore`), `tests/test_project_engine.py::test_persistencia_sobrevive_a_releitura` |
-| Timeline não destrutiva | add/move/trim/split/delete/duplicate/slip/slide/roll + ripple, marcadores, regiões, anotação por grupo (`cenas`/`pausas`), faixas extras | `tests/test_project_engine.py` (82 testes) |
+| Timeline não destrutiva | add/move/trim/split/delete/duplicate/slip/slide/roll + ripple, marcadores, regiões, anotação por grupo (`cenas`/`pausas`), faixas extras | `tests/test_project_engine.py` (89 testes) |
 | Undo/redo transacional | `store.edit()` agrupa N mutações em um passo; falha no meio não deixa rastro; operação sem efeito não gasta passo nem versão | `test_um_edit_contexto_e_um_passo_de_undo`, `test_undo_nao_aparece_quando_edicao_falha`, `tests/test_api.py::test_operacao_sem_efeito_nao_consome_undo_nem_versao` |
 | Validação | erros e avisos com `code`/`severity` (colisão, fora do arquivo, mídia ausente, fades, transição, sync) | `validate_project`, `test_valid_*` |
 | Renderização multi-faixa | grafo único de `filter_complex` para vídeo sobreposto, títulos `drawtext`, legendas ASS próprias, mixagem de áudio, `atempo` em cadeia | `editor_render.py::_TimelineGraph`, `test_render_multicamadas_*` |
@@ -25,10 +32,12 @@ Data da auditoria: 2026-10-24. Atualizada em 2026-10-25 com a análise de conte�
 | Codecs e containers | libx264/libx265/VP9, NVENC quando existir, `faststart`, CRF/preset/audio bitrate validados | `_encoder_args`, `test_encoder_args_*` |
 | Legendas | SRT/VTT/ASS parseados, posição (inferior/centro/topo), margem, fonte, cor validadas, queima verificada quadro a quadro | `_write_subtitle_ass`, `test_write_subtitle_ass_*` |
 | Títulos | texto, tamanho, cor, posição, fundo | `add_text_clip`, `test_subtitle_position_*` |
-| IA com tool calling real | `lmstudio` SDK, `llm.act(chat, TOOLS)`, 21 ferramentas (incluindo `analyze_timeline_clip` e `clear_timeline_annotations`), histórico por projeto, timeout de turno | `timeline_agent.py`, `tests/test_timeline_agent.py` (67 testes, LM Studio simulado) + `tests/test_analysis_agent.py` |
-| Skills | 21 skills × 10 seções obrigatórias, catálogo no prompt, carga sob demanda, ferramentas conferidas contra `TOOLS` | `editor_skills.py`, `tests/test_skills.py` (360 testes) |
-| API HTTP do editor | `/api/editor/*` com 22 operações, rota `/analyze`, undo/redo, versões, render, filas, QC, mídia, skills e chat; 400/404/409 sem vazar traceback | `editor_api.py`, `tests/test_api.py` (83 testes), `tests/test_analysis.py` (rota `/analyze`) |
-| Interface | `/editor` com timeline multifaixa, monitores, inspetor, painel de mídia, render, chat com eventos ao vivo; regiões visíveis e criáveis por entrada/saída, bloco **Análise** no inspetor; `/` clássico preservado | `templates/editor.html`, `static/editor.js` |
+| IA com tool calling real | registro de provedores (`ai_provedores.py`: LM Studio, a CLI `lms chat`, Ollama, endpoint OpenAI-compatível próprio e a CLI `opencode run`), escolha salva em `state/ai.json` sem segredo, laço de ferramentas em HTTP (`ai_ferramentas.rodar_turno`) com as 21 ferramentas, histórico por projeto, prazo de turno com aviso medido | `timeline_agent.py`, `ai_provedores.py`, `ai_ferramentas.py`, `tests/test_timeline_agent.py` (67 testes), `tests/test_ai_provedores.py` (38), `tests/test_ai_ferramentas.py` (25) — servidor OpenAI-compatível real na loopback, sem SDK |
+| Skills | 23 skills × 10 seções obrigatórias, catálogo no prompt, carga sob demanda, ferramentas conferidas contra `TOOLS` | `editor_skills.py`, `tests/test_skills.py` (437 testes) |
+| Skills nos agentes de fora | `skills/` espelhado em `.claude/skills` (OpenCode, Claude Code) e `.agents/skills` (OpenCode, Codex, Cursor), `--check` saindo 1 com pendência, 14 oficiais intocadas, `AGENTS.md` na raiz lido pelas quatro ferramentas | `skills_install.py`, `tests/test_skills_install.py` (12 testes), `AGENTS.md`, `CLAUDE.md` |
+| Ferramentas na IDE | servidor MCP em stdio com as 21 funções do agente, registrado em `opencode.json`, `.mcp.json` e `.cursor/mcp.json` | `mcp_server.py`, `tests/test_mcp_server.py` (8 testes, protocolo real em memória) |
+| API HTTP do editor | 25 operações `/api/editor/*` + 2 `/api/ai/*`, rota `/analyze`, undo/redo, versões, render, filas, QC, mídia, skills, chat e escolha de provedor/modelo; 400/404/409 sem vazar traceback | `editor_api.py`, `tests/test_api.py` (103 testes), `tests/test_analysis.py` (rota `/analyze`) |
+| Interface | `/editor` com timeline multifaixa, monitores, inspetor, painel de mídia, render, chat com eventos ao vivo e seletor de provedor/modelo (roster inteiro do servidor escolhido, com digitação livre); regiões visíveis e criáveis por entrada/saída, bloco **Análise** no inspetor; `/` clássico preservado | `templates/editor.html`, `static/editor.js`, gate `test_pagina_tem_o_seletor_de_ia_que_o_js_preenche` |
 | Ferramentas de arquivo único | 23 operações FFmpeg (cena, silêncio, thumbnail, contact sheet, shorts, loudness, GIF…) | `youtube_editor_tools.py` |
 
 ### 1.2 O que NÃO existe e é exigido pelo objetivo
@@ -66,7 +75,7 @@ imagem além de volume, fade e `eq` por clipe.
 - [x] Autosave, recuperação e versões em disco.
 - [x] Renderizador multi-faixa com progresso, cancelamento, log e QC.
 - [x] API REST + WebSocket e interface de editor.
-- [x] 21 skills com as 10 seções obrigatórias e ferramentas verificadas.
+- [x] 23 skills com as 10 seções obrigatórias e ferramentas verificadas.
 - [x] Prévia separada da exportação final.
 - [x] Suíte de testes do motor, do render, das skills, da API HTTP e do agente.
 

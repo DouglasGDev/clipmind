@@ -27,8 +27,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Optional
 
-import editor_analysis
-from editor_project import (
+from engine import editor_analysis
+from engine.editor_project import (
     ProjectError,
     ProjectStore,
     STORE,
@@ -40,7 +40,7 @@ from editor_project import (
     project_duration,
     validate_project,
 )
-from youtube_editor_tools import OUTPUT_DIR, ensure_output_dir
+from engine.youtube_editor_tools import OUTPUT_DIR, ensure_output_dir
 
 
 FFMPEG = "ffmpeg"

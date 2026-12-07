@@ -27,11 +27,19 @@ output/
 test_videos/
 uploads/
 
+# peso local: dependências e modelos (Piper/Whisper) baixados
+node_modules/
+models/
+
 # Projetos locais e logs (caminhos absolutos da máquina de cada um)
 projects/
 *.log
 .pytest_cache/
 __pycache__/
+
+# Preferência de IA desta máquina: qual provedor e qual modelo estão ativos.
+# Nunca guarda token — o que se salva é o NOME da variável de ambiente.
+state/
 
 # OS
 .DS_Store
@@ -40,3 +48,10 @@ desktop.ini
 
 # LM Studio
 .lms/
+
+# Skills oficiais do Remotion instaladas por `npx remotion skills add` — o
+# skills-lock.json versionado basta para reproduzi-las. As skills do repo são
+# espelhadas por `python -m engine.skills_install` e ficam versionadas: clone
+# novo tem que entregar o catálogo aos agentes sem passo extra.
+.claude/skills/remotion-*/
+.agents/skills/remotion-*/

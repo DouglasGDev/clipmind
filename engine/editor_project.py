@@ -30,6 +30,21 @@ PROJECT_SCHEMA = 1
 MAX_UNDO = 100
 MAX_VERSIONS = 30
 
+# O catálogo de fundos é um só: o núcleo Remotion desenha a partir dele e o
+# motor valida o nome contra a mesma lista.
+NUCLEO = Path(__file__).resolve().parents[1]
+ARQUIVO_TEMPLATES = NUCLEO / "src" / "templates" / "backgrounds.json"
+
+
+def templates_de_fundo() -> list[str]:
+    """Nomes de fundo que o núcleo sabe desenhar, na ordem do catálogo."""
+    try:
+        dados = json.loads(ARQUIVO_TEMPLATES.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        raise ProjectError(f"Não consegui ler os templates de fundo em {ARQUIVO_TEMPLATES}: {e}") from None
+    return [str(nome) for nome in dados]
+
+
 TRACK_TYPES = {"video", "audio", "text", "subtitle"}
 POSITIONS = {
     "topo": ("(w-text_w)/2", "h*0.08"),
@@ -1134,6 +1149,17 @@ def set_project_settings(project: dict, **props: Any) -> dict:
             if not nome:
                 raise ProjectError("Nome do projeto vazio")
             project["name"] = nome[:120]
+        elif chave == "background":
+            fundo = str(valor).strip().lower()
+            if fundo in {"", "none", "nenhum"}:
+                settings.pop("background", None)
+                continue
+            disponiveis = templates_de_fundo()
+            if fundo not in disponiveis:
+                raise ProjectError(
+                    f"Template de fundo desconhecido: {fundo}. Use: {', '.join(disponiveis)} (ou 'none')."
+                )
+            settings["background"] = {"template": fundo}
         else:
             raise ProjectError(f"Configuração não suportada: {chave}")
     if settings["width"] % 2 or settings["height"] % 2:
@@ -1398,6 +1424,10 @@ class ProjectStore:
         self._active_file = self.root / "active.json"
 
     # -- arquivos ---------------------------------------------------------
+    def project_dir(self, project_id: str) -> Path:
+        """Pasta do projeto em disco — onde o pipeline grava a mídia que gera."""
+        return self._dir(project_id)
+
     def _dir(self, project_id: str) -> Path:
         if not re.fullmatch(r"p_[a-f0-9]{10}", str(project_id or "")):
             raise ProjectError(f"ID de projeto inválido: {project_id}")

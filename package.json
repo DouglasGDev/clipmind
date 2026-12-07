@@ -1,0 +1,35 @@
+{
+  "name": "clipmind",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Plataforma de criação e edição de vídeos com IA — núcleo Remotion, motor de mídia FFmpeg legado.",
+  "type": "module",
+  "scripts": {
+    "dev": "remotion studio",
+    "media": "node src/server/media-server.ts",
+    "render": "remotion render",
+    "render:project": "node scripts/render.ts",
+    "compositions": "remotion compositions",
+    "still": "remotion still",
+    "upload": "remotion upload",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "skills": "python -m engine.skills_install",
+    "skills:check": "python -m engine.skills_install --check"
+  },
+  "dependencies": {
+    "@remotion/captions": "4.0.548",
+    "@remotion/cli": "4.0.548",
+    "@remotion/preload": "4.0.548",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "remotion": "4.0.548"
+  },
+  "devDependencies": {
+    "@remotion/bundler": "4.0.548",
+    "@remotion/renderer": "4.0.548",
+    "@types/react": "^19.3.3",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

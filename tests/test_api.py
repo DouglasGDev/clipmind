@@ -6,8 +6,10 @@ undo/redo, versões, validação, o serviço de mídia, o catálogo de skills, a
 tarefas de render e o comportamento diante de corpos malformados.
 
 O app é montado à mão (FastAPI + router) para não arrastar a rota de WebSocket
-de server.py. O chat (POST /api/editor/projects/{id}/chat e /chat/reset) e o
-WebSocket NÃO são exercitados aqui: exigem o LM Studio de pé.
+de server.py — o WebSocket em si não é exercitado aqui. O status de IA e o turno
+de chat rodam contra o servidor OpenAI-compatível de loopback do conftest: os
+dois ramos do status (conectado e fora do ar) e o ida-e-volta da ferramenta pelo
+HTTP da rota.
 
 Os handlers usam o STORE singleton de editor_project, que tests/conftest.py já
 isolou em CLIPMIND_PROJECTS, apontando para uma árvore descartável.
@@ -23,9 +25,18 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import editor_api
-import editor_skills
-from conftest import MEDIA, requires_media
+from engine import editor_api
+from engine import editor_skills
+from conftest import (
+    MEDIA,
+    RAIZ,
+    ServidorLLM,
+    apontar_provedor,
+    chamada_de,
+    porta_livre,
+    requires_media,
+    resposta_de,
+)
 
 ID_PROJETO = re.compile(r"^p_[a-f0-9]{10}$")
 _CHAVES_PAYLOAD = {"project", "issues", "history", "summary", "active"}
@@ -140,21 +151,90 @@ def test_pagina_do_editor_devolve_o_esqueleto_html(client: TestClient):
     assert "/static/editor.js" in html
 
 
-def test_status_devolve_dicionario_renderizavel(client: TestClient):
-    resposta = client.get("/api/editor/status")
+def test_pagina_tem_o_seletor_de_ia_que_o_js_preenche(client: TestClient):
+    """
+    Cada `#id` que o laço do seletor toca precisa existir no HTML.
+
+    É o gate contra botão decorativo: um select sem id no template faz o
+    `$("#ai-apply")` devolver null e o `?.` esconder o bug — a página parece viva
+    e nunca aponta o modelo.
+    """
+    html = client.get("/editor").text
+    js = (RAIZ / "static" / "editor.js").read_text(encoding="utf-8")
+
+    usados = set(re.findall(r'\$\("#(ai-[a-z-]+)"\)', js))
+    assert {"ai-status", "ai-provider", "ai-model", "ai-model-list", "ai-apply", "ai-token"} == usados
+    for elemento in usados | {"ai-pick"}:
+        assert f'id="{elemento}"' in html, f"o JS procura #{elemento}, o HTML não tem"
+    assert 'id="ai-apply" class="btn btn-small" type="button" disabled' in html
+    # O modelo é campo livre com sugestões: sem o `list=` o datalist é enfeite e os
+    # centenas de modelos de um provedor de nuvem nunca aparecem para digitar.
+    assert 'id="ai-model" list="ai-model-list"' in html
+
+
+def test_o_js_do_seletor_popula_as_sugestoes_de_modelo(client):
+    """O roster que a API devolve tem de chegar ao datalist — senão é JSON órfão."""
+    js = (RAIZ / "static" / "editor.js").read_text(encoding="utf-8")
+    corpo = js[js.index("function renderIA()"):js.index("async function carregarPainelIA()")]
+
+    assert 'const lista = $("#ai-model-list");' in corpo
+    assert "lista.replaceChildren(...modelos.map(sugestao))" in corpo
+    assert "campo.value = ia.digitado || linha.modelo || \"\"" in corpo
+    assert "campo.disabled = !fonte;" in corpo
+
+
+def test_js_do_editor_so_chama_rotas_que_existem():
+    """Nada de endpoint inventado na interface: rota ausente é 404 na cara do usuário."""
+    js = (RAIZ / "static" / "editor.js").read_text(encoding="utf-8")
+    rotas = [r.path for r in editor_api.router.routes]
+    chamadas = {c.split("?", 1)[0] for c in re.findall(r'[`"](/api/[^`"\'$\n{]*)', js)}
+
+    assert len(chamadas) >= 10, "o arquivo mudou de forma? o gate depende dos literais"
+    for chamada in sorted(chamadas):
+        assert any(rota.startswith(chamada) for rota in rotas), f"{chamada} não é uma rota do editor"
+
+
+def test_status_devolve_as_chaves_que_a_interface_mostra(client, monkeypatch):
+    """
+    O badge do editor vive destas chaves — e nenhuma delas carrega o token.
+
+    O servidor LLM é o fake de loopback do conftest, então a rota é exercitada no
+    transporte real (o GET /models de verdade) em vez de um dublê de `agent_status`.
+    """
+    with ServidorLLM([], modelos=("qwen-3.5-27b", "llama-3.3-70b")) as srv:
+        apontar_provedor(monkeypatch, srv.base_url)
+        monkeypatch.setenv("CLIPMIND_LLM_API_KEY", "sk-falso-que-ningem-usa")
+        resposta = client.get("/api/editor/status")
+
     assert resposta.status_code == 200
     status = resposta.json()
-    # chaves comuns aos dois ramos de agent_status() + o acréscimo desta rota
-    assert {"connected", "model", "skills"} <= set(status)
-    assert isinstance(status["connected"], bool)
-    assert isinstance(status["model"], str) and status["model"]
+    assert status["connected"] is True
+    assert status["provider"] == "laço"
+    assert status["provider_nome"] == "Servidor de teste"
+    assert status["tipo"] == "openai"
+    assert status["base_url"] == srv.base_url
+    assert status["model"] == "qwen-3.5-27b"
+    assert status["models"] == ["qwen-3.5-27b", "llama-3.3-70b"]
+    assert status["models_total"] == 2
+    # a interface mostra o nome da variável; o valor fica só no ambiente do processo
+    assert status["auth"] is True
+    assert status["auth_env"] == "CLIPMIND_LLM_API_KEY"
     assert status["skills"] == len(editor_skills.list_skills())
-    if status["connected"]:
-        assert isinstance(status["has_matching_model"], bool)
-        assert isinstance(status["loaded_models"], list)
-        assert isinstance(status["downloaded_count"], int)
-    else:
-        assert isinstance(status["error"], str) and status["error"]
+    assert "sk-falso" not in json.dumps(status, ensure_ascii=False)
+
+
+def test_status_de_provedor_fora_do_ar_diz_qual_servidor_abrir(client, monkeypatch):
+    """Ramo desligado: o erro nomeia o endereço e o `model` simplesmente não existe."""
+    address = f"http://127.0.0.1:{porta_livre()}/v1"
+    apontar_provedor(monkeypatch, address)
+    resposta = client.get("/api/editor/status")
+
+    assert resposta.status_code == 200
+    status = resposta.json()
+    assert status["connected"] is False
+    assert "model" not in status
+    assert status["skills"] == len(editor_skills.list_skills())
+    assert address in status["error"]
 
 
 def test_rota_inexistente_devolve_404_sem_rastreio(client: TestClient):
@@ -823,6 +903,269 @@ def test_render_de_previa_gera_arquivo_validavel(client: TestClient, render_dir:
     conferido = client.post(f"/api/editor/jobs/{job['id']}/validate")
     assert conferido.status_code == 200
     assert {"ok", "issues", "measurements", "probe"} <= set(conferido.json()["qc"])
+
+
+# ------------------------------------------------------------------- painel IA
+
+
+def _maquina_isolada(monkeypatch, tmp_path) -> None:
+    """
+    O painel de IA reflete a máquina de quem roda — o teste tem de mandar na máquina.
+
+    Estado em arquivo descartável e nenhuma variável do ambiente herdada: senão a
+    escolha salva num teste aparece no seguinte e o provedor efetivo vem do LM
+    Studio real de quem desenvolve.
+    """
+    monkeypatch.setenv("CLIPMIND_AI_STATE", str(tmp_path / "ai.json"))
+    for variavel in ("CLIPMIND_AI_PROVIDER", "CLIPMIND_LLM_BASE_URL",
+                     "CLIPMIND_LLM_MODEL", "CLIPMIND_MODEL", "CLIPMIND_LLM_TIMEOUT",
+                     "CLIPMIND_LLM_API_KEY"):
+        monkeypatch.delenv(variavel, raising=False)
+
+
+def test_painel_de_ia_lista_os_provedores_mas_nunca_o_token(client, monkeypatch, tmp_path):
+    _maquina_isolada(monkeypatch, tmp_path)
+    with ServidorLLM([]) as srv:
+        monkeypatch.setenv("CLIPMIND_LLM_BASE_URL", srv.base_url)
+        monkeypatch.setenv("CLIPMIND_LLM_API_KEY", "sk-falso-que-ningem-usa")
+        resposta = client.get("/api/ai/provedores")
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert {p["id"] for p in corpo["provedores"]} >= {
+        "lmstudio", "lmstudio-cli", "ollama", "openrouter", "opencode"
+    }
+    # sem nada salvo, o padrão da máquina é o LM Studio local
+    assert corpo["ativo"] == "lmstudio"
+    linha = [p for p in corpo["provedores"] if p["id"] == "lmstudio"][0]
+    assert linha["ativo"] is True
+    assert linha["base_url"] == "http://127.0.0.1:1234/v1"
+    # o que a interface mostra sobre o token é o nome da variável e se ela tem valor
+    assert linha["api_key_env"] == "CLIPMIND_LLM_API_KEY"
+    assert linha["token_definido"] is True
+    assert corpo["efetivo"]["provider"] == "lmstudio"
+    assert corpo["efetivo"]["connected"] is True
+    assert corpo["efetivo"]["model"] == "qwen-3.5-27b"
+    assert "sk-falso" not in resposta.text
+
+
+def test_escolher_provedor_pelo_http_salva_a_preferencia(client, monkeypatch, tmp_path, eventos):
+    _maquina_isolada(monkeypatch, tmp_path)
+    with ServidorLLM([]) as srv:
+        monkeypatch.setenv("CLIPMIND_LLM_BASE_URL", srv.base_url)
+        resposta = client.post("/api/ai/provedor",
+                               json={"provider": "ollama", "modelo": "qwen2.5-coder", "timeout": 1800})
+
+    assert resposta.status_code == 200, resposta.text
+    corpo = resposta.json()
+    assert corpo["ativo"] == "ollama"
+    assert "aviso" not in corpo, "sem variável fixando o provedor, a escolha vale"
+    ollama = [p for p in corpo["provedores"] if p["id"] == "ollama"][0]
+    assert ollama == {
+        **ollama, "ativo": True, "modelo": "qwen2.5-coder", "timeout": 1800.0,
+    }
+    assert corpo["efetivo"]["provider"] == "ollama"
+    assert corpo["efetivo"]["tipo"] == "openai"
+    # o arquivo é o que sobrevive ao reinício do servidor
+    salvo = json.loads((tmp_path / "ai.json").read_text(encoding="utf-8"))
+    assert salvo["ativo"] == "ollama"
+    assert salvo["ajustes"]["ollama"]["modelo"] == "qwen2.5-coder"
+    assert [e for e in eventos if e["type"] == "ai_provedor"] == [
+        {"type": "ai_provedor", "provider": "ollama", "model": "qwen2.5-coder"}
+    ]
+
+
+def test_escolher_provedor_descarta_a_conversa_veia_de_outro_modelo(client, monkeypatch, tmp_path):
+    """
+    Trocar de modelo no meio da conversa deixaria o agente lendo edições que o
+    outro modelo fez. A rota tem de zerar o histórico, e isso é observável: o
+    primeiro pedido do turno seguinte só tem system + user.
+    """
+    _maquina_isolada(monkeypatch, tmp_path)
+    pid = _criar(client)["project"]["id"]
+    with ServidorLLM([resposta_de("Primeiro turno pronto.")]) as primeiro:
+        monkeypatch.setenv("CLIPMIND_LLM_BASE_URL", primeiro.base_url)
+        primeira = client.post(f"/api/editor/projects/{pid}/chat",
+                               json={"message": "oi", "turn_id": "a"})
+        assert primeira.json()["answer"] == "Primeiro turno pronto."
+        assert [m["role"] for m in primeiro.pedidos[0]["json"]["messages"]] == ["system", "user"]
+
+    client.post("/api/ai/provedor", json={"provider": "ollama"})
+
+    with ServidorLLM([resposta_de("Segundo turno pronto.")]) as segundo:
+        monkeypatch.setenv("CLIPMIND_LLM_BASE_URL", segundo.base_url)
+        corpo = client.post(f"/api/editor/projects/{pid}/chat",
+                            json={"message": "de novo", "turn_id": "b"}).json()
+
+    assert corpo["answer"] == "Segundo turno pronto."
+    papeis = [m["role"] for m in segundo.pedidos[0]["json"]["messages"]]
+    assert papeis == ["system", "user"], "a conversa anterior não acompanha a troca"
+
+
+def test_escolher_provedor_pelo_http_avisa_quem_o_ambiente_fixa(client, monkeypatch, tmp_path):
+    """CLIPMIND_AI_PROVIDER tem prioridade: dizer só "salvo" seria mentir para a UI."""
+    _maquina_isolada(monkeypatch, tmp_path)
+    with ServidorLLM([]) as srv:
+        monkeypatch.setenv("CLIPMIND_LLM_BASE_URL", srv.base_url)
+        monkeypatch.setenv("CLIPMIND_AI_PROVIDER", "ollama")
+        corpo = client.post("/api/ai/provedor", json={"provider": "openrouter"}).json()
+
+    assert corpo["ativo"] == "ollama", "o ambiente ganha do arquivo"
+    assert corpo["efetivo"]["provider"] == "ollama"
+    assert "CLIPMIND_AI_PROVIDER" in corpo["aviso"]
+
+
+@pytest.mark.parametrize(
+    "corpo,trecho",
+    [
+        ({}, "Informe o provedor"),
+        ({"provedor": "ollama"}, "Campo inesperado"),
+        ({"provider": "nao-existe"}, "não existe"),
+        ({"provider": "ollama", "timeout": "10min"}, "não é número"),
+        ({"provider": "ollama", "timeout": 0}, "precisa ser positivo"),
+    ],
+)
+def test_escolher_provedor_recusa_pedido_impossivel(client, monkeypatch, tmp_path, corpo, trecho):
+    _maquina_isolada(monkeypatch, tmp_path)
+    with ServidorLLM([]) as srv:
+        monkeypatch.setenv("CLIPMIND_LLM_BASE_URL", srv.base_url)
+        resposta = client.post("/api/ai/provedor", json=corpo)
+
+    assert resposta.status_code == 400
+    assert trecho in resposta.json()["detail"]
+    caminho = tmp_path / "ai.json"
+    salvo = json.loads(caminho.read_text(encoding="utf-8")) if caminho.is_file() else {}
+    assert "ativo" not in salvo, "pedido recusado não pode ter mudado a escolha salva"
+
+
+def test_painel_sonda_outro_provedor_sem_trocar_o_ativo(client, monkeypatch, tmp_path):
+    """
+    A página oferece o modelo do provedor antes de aplicá-lo, e para isso precisa do
+    roster dele — sondar não pode mudar a escolha salva nem o arquivo de estado.
+    """
+    from engine import ai_provedores
+
+    _maquina_isolada(monkeypatch, tmp_path)
+    with ServidorLLM([], modelos=("llama-3.3-70b", "qwen2.5-coder")) as sonda, \
+            ServidorLLM([], modelos=("qwen-3.5-27b",)) as ativo:
+        monkeypatch.setenv("CLIPMIND_LLM_BASE_URL", ativo.base_url)
+        ai_provedores.definir_personalizado("garagem", base_url=sonda.base_url, nome="Na garagem")
+        corpo = client.get("/api/ai/provedores?probe=garagem").json()
+
+    assert corpo["ativo"] == "lmstudio"
+    assert corpo["efetivo"]["model"] == "qwen-3.5-27b"
+    assert corpo["probe"]["provider"] == "garagem"
+    assert corpo["probe"]["models"] == ["llama-3.3-70b", "qwen2.5-coder"]
+    assert corpo["probe"]["models_total"] == 2
+    assert json.loads((tmp_path / "ai.json").read_text(encoding="utf-8"))["personalizados"]["garagem"]["base_url"] == sonda.base_url
+    assert "ativo" not in json.loads((tmp_path / "ai.json").read_text(encoding="utf-8"))
+
+
+def test_painel_devolve_todos_os_modelos_e_o_badge_corta_dez(client, monkeypatch, tmp_path):
+    """
+    442 modelos no `opencode models` e um seletor de dez é uma lista falsa.
+
+    Os números saem do mesmo teste porque a diferença é decisão: o painel pede
+    `limite_modelos=0` para o provedor ativo e para a sonda, o badge de
+    `/api/editor/status` fica em dez.
+    """
+    from engine import ai_provedores
+
+    _maquina_isolada(monkeypatch, tmp_path)
+    modelos = tuple(f"clipmind-{n}" for n in range(13))
+    outros = tuple(f"garagem-{n}" for n in range(12))
+    with ServidorLLM([], modelos=modelos) as srv, ServidorLLM([], modelos=outros) as garagem:
+        monkeypatch.setenv("CLIPMIND_LLM_BASE_URL", srv.base_url)
+        ai_provedores.definir_personalizado("garagem", base_url=garagem.base_url)
+        painel = client.get("/api/ai/provedores?probe=garagem").json()
+        status = client.get("/api/editor/status").json()
+
+    assert painel["efetivo"]["models"] == list(modelos)
+    assert painel["efetivo"]["models_total"] == 13
+    assert painel["probe"]["models"] == list(outros)
+    assert painel["probe"]["models_total"] == 12
+    assert len(status["models"]) == 10
+    assert status["models_total"] == 13
+
+
+def test_painel_de_sonda_em_provedor_inexistente_e_404_com_a_lista(client, monkeypatch, tmp_path):
+    _maquina_isolada(monkeypatch, tmp_path)
+    with ServidorLLM([]) as srv:
+        monkeypatch.setenv("CLIPMIND_LLM_BASE_URL", srv.base_url)
+        resposta = client.get("/api/ai/provedores?probe=fantasma")
+
+    assert resposta.status_code == 404
+    assert "fantasma" in resposta.json()["detail"]
+    assert "lmstudio" in resposta.json()["detail"]
+
+
+# ------------------------------------------------------------------- chat
+
+
+def test_rota_de_chat_aplica_a_ferramenta_e_devolve_a_timeline(client: TestClient, monkeypatch, eventos):
+    """
+    O caminho inteiro da IA pelo HTTP: ida com `tool_calls`, volta com o
+    resultado, resposta final e o projeto já editado no mesmo payload.
+    """
+    pid = _criar(client)["project"]["id"]
+    rodadas = [
+        resposta_de(chamadas=(chamada_de("add_timeline_text", {"project_id": pid, "text": "Abertura"}),)),
+        resposta_de("Título na faixa t1."),
+    ]
+    with ServidorLLM(rodadas) as srv:
+        apontar_provedor(monkeypatch, srv.base_url)
+        resposta = client.post(f"/api/editor/projects/{pid}/chat",
+                               json={"message": "põe o título Abertura", "turn_id": "t1"})
+
+    assert resposta.status_code == 200, resposta.text
+    corpo = resposta.json()
+    assert corpo["answer"] == "Título na faixa t1."
+    assert corpo["turn_id"] == "t1"
+    assert "error" not in corpo
+    texto = [c for f in corpo["project"]["tracks"] if f["id"] == "t1" for c in f["clips"]]
+    assert [c["text"]["content"] for c in texto] == ["Abertura"]
+    # o resultado da ferramenta volta para o modelo antes da resposta final
+    papeis = [m["role"] for m in srv.pedidos[-1]["json"]["messages"]]
+    assert papeis == ["system", "user", "assistant", "tool"]
+
+    agente = [e for e in eventos if e["type"] == "editor_agent"]
+    assert [e["kind"] for e in agente] == ["tool_call", "tool_result", "text", "answer"]
+    assert all(e["turn_id"] == "t1" and e["project_id"] == pid for e in agente)
+    assert any(e["type"] == "editor_project_changed" for e in eventos)
+
+
+def test_rota_de_chat_de_provedor_fora_do_ar_nao_e_500(client: TestClient, monkeypatch):
+    """Sem servidor de pé a página recebe o texto acionável, não uma tela quebrada."""
+    pid = _criar(client)["project"]["id"]
+    address = f"http://127.0.0.1:{porta_livre()}/v1"
+    apontar_provedor(monkeypatch, address)
+    resposta = client.post(f"/api/editor/projects/{pid}/chat", json={"message": "oi", "turn_id": "t2"})
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["error"] is True
+    assert address in corpo["answer"]
+    assert corpo.get("project") is None
+
+
+def test_rota_de_chat_exige_mensagem(client: TestClient, monkeypatch):
+    pid = _criar(client)["project"]["id"]
+    apontar_provedor(monkeypatch, f"http://127.0.0.1:{porta_livre()}/v1")
+    resposta = client.post(f"/api/editor/projects/{pid}/chat", json={"message": "   "})
+
+    assert resposta.status_code == 400
+    assert resposta.json()["detail"] == "Mensagem vazia"
+
+
+def test_rota_de_reset_de_chat_anuncia_a_interface(client: TestClient, eventos):
+    pid = _criar(client)["project"]["id"]
+    resposta = client.post(f"/api/editor/projects/{pid}/chat/reset")
+
+    assert resposta.status_code == 200
+    assert resposta.json() == {"ok": True}
+    assert [e for e in eventos if e["type"] == "editor_chat_reset"] == [
+        {"type": "editor_chat_reset", "project_id": pid}
+    ]
 
 
 # -------------------------------------------------------- corpos malformados

@@ -1211,6 +1211,47 @@ body.trimming * {
 
 /* ------------------------------------------------------------------- chat */
 
+.ai-pick {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 9px 11px;
+    border-bottom: 1px solid var(--border);
+    flex: none;
+}
+
+.ai-pick-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+/* O campo nasce desabilitado ("descobrindo...") e o Chrome escurece tanto o texto
+   quanto o placeholder a ponto de sumir no painel escuro. */
+.ai-pick input::placeholder {
+    color: var(--muted);
+    opacity: 1;
+}
+
+.ai-pick input:disabled {
+    opacity: 1;
+    -webkit-text-fill-color: var(--muted);
+}
+
+.ai-token {
+    font-size: 10px;
+    color: var(--muted);
+}
+
+.ai-token.on {
+    color: var(--ok);
+}
+
+.ai-token.off {
+    color: var(--warn);
+}
+
 .chat-head {
     display: flex;
     align-items: center;
@@ -1618,6 +1659,7 @@ dialog h2 {
 }
 
 .ed-toast.ok { border-color: rgba(52, 211, 153, 0.45); }
+.ed-toast.warn { border-color: rgba(251, 191, 36, 0.5); color: #fde9b8; }
 .ed-toast.error { border-color: rgba(248, 113, 113, 0.5); color: #fecaca; }
 
 @keyframes ed-toast-in {

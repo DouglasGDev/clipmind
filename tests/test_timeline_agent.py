@@ -1,11 +1,11 @@
 """
-Testes do agente de timeline (timeline_agent) com o LM Studio simulado.
+Testes do agente de timeline (timeline_agent) com um servidor LLM local.
 
 Nada aqui fala com a GPU: o que se prova é o contrato entre a IA e o motor, que
 é justamente a parte que não pode falhar quando o modelo decide chamar uma
-ferramenta. O SDK é simulado no ponto exato em que ele entra — AsyncClient,
-list_loaded/list_downloaded/model e .act() —, com o mesmo wire format camelCase
-que o SDK 1.5.0 usa.
+ferramenta. O servidor é um OpenAI-compatível real na loopback (`conftest.
+ServidorLLM`), então o wire format exercitado é o mesmo do LM Studio, do Ollama
+ou de um endpoint próprio.
 
 Coberto:
 - a superfície de ferramentas é fechada e nenhuma aceita comando de shell;
@@ -14,8 +14,8 @@ Coberto:
 - exclusão exige aval explícito do usuário;
 - cada edição aprovada é exatamente um passo de undo;
 - o resumo enviado ao modelo tem teto, para não estourar a janela de contexto;
-- o turno reporta o LM Studio fora do ar, o modelo ausente, a ambiguidade entre
-  vários modelos e o estouro de prazo em linguagem acionável.
+- o turno reporta servidor fora do ar, 401, servidor lento, roster vazio e
+  modelo apontado fora da lista em linguagem acionável.
 """
 
 import asyncio
@@ -24,15 +24,22 @@ import json
 import shutil
 from types import SimpleNamespace
 
-import lmstudio as lms
 import pytest
 
-import agent
-import editor_render
-import editor_project as ep
-import timeline_agent
-from conftest import MEDIA, requires_media
-from editor_project import ProjectStore, get_clip
+from conftest import (
+    MEDIA,
+    ServidorLLM,
+    apontar_provedor,
+    chamada_de,
+    porta_livre,
+    requires_media,
+    resposta_de,
+)
+from engine import ai_ferramentas
+from engine import editor_render
+from engine import editor_project as ep
+from engine import timeline_agent
+from engine.editor_project import ProjectStore, get_clip
 
 
 # --------------------------------------------------------------------- infra
@@ -58,22 +65,6 @@ def _por_nome(nome: str):
         if ferramenta.__name__ == nome:
             return ferramenta
     raise AssertionError(f"ferramenta {nome} não está registrada")
-
-
-def _partes(mensagem) -> list[dict]:
-    """Extrai o texto de uma entrada do Chat sem depender de atributo privado."""
-    converter = getattr(mensagem, "to_dict", None)
-    dados = converter() if callable(converter) else {"content": getattr(mensagem, "content", [])}
-    conteudo = (dados or {}).get("content") or []
-    partes = []
-    for parte in conteudo:
-        if isinstance(parte, dict):
-            partes.append(parte)
-        elif hasattr(parte, "to_dict"):
-            partes.append(parte.to_dict())
-        else:
-            partes.append({"text": str(parte)})
-    return partes
 
 
 def _roda(coro):
@@ -502,106 +493,110 @@ def test_load_editor_skill_inexistente_devolve_erro(loja):
 # -------------------------------------------------------- turno com LM Studio
 
 
-class _ModeloFalso:
-    """Imita o .act() do SDK: entrega eventos no wire format e devolve o texto."""
-
-    def __init__(self, ao_atuar):
-        self._ao_atuar = ao_atuar
-
-    async def act(self, chat, tools, on_message=None, **_kwargs):
-        return await self._ao_atuar(chat, tools, on_message)
+# --------------------------------------------------------------------- turno
+#
+# O turno roda contra um servidor OpenAI-compatível de verdade na loopback: o
+# wire format — `tools`, `tool_calls`, `arguments` em string JSON, o resultado
+# voltando como `role="tool"` — é justamente o que muda de um provedor para o
+# outro, e é ele que não pode quebrar quando o modelo decide editar a timeline.
 
 
-class _LlmFalso:
-    def __init__(self, carregados=(), baixados=(), modelo=None, erro_modelo=None):
-        self.carregados = list(carregados)
-        self.baixados = list(baixados)
-        self.modelo = modelo
-        self.erro_modelo = erro_modelo
-        self.carga: dict = {}
+def _recolher() -> tuple[list[dict], object]:
+    eventos: list[dict] = []
 
-    async def list_loaded(self):
-        return self.carregados
+    async def on_event(evento: dict) -> None:
+        eventos.append(evento)
 
-    async def list_downloaded(self):
-        return self.baixados
-
-    async def model(self, key, **kwargs):
-        self.carga = {"key": key, **kwargs}
-        if self.erro_modelo:
-            raise self.erro_modelo
-        return self.modelo
-
-
-class _ClienteFalso:
-    def __init__(self, llm, erro_entrada=None):
-        self.llm = llm
-        self.erro_entrada = erro_entrada
-        self.fechado = False
-
-    async def __aenter__(self):
-        if self.erro_entrada:
-            raise self.erro_entrada
-        return self
-
-    async def __aexit__(self, *exc):
-        self.fechado = True
-        return False
-
-
-def _instala_cliente(monkeypatch, cliente, modelo_nome=""):
-    """Põe o cliente simulado no lugar do SDK e trava a escolha de modelo."""
-    monkeypatch.setattr(timeline_agent, "AsyncClient", lambda **kwargs: cliente)
-    monkeypatch.setattr(agent, "MODEL_NAME", modelo_nome)
-    return cliente
-
-
-def _turno_chamando(nome, argumentos, texto_final):
-    async def ao_atuar(chat, tools, on_message):
-        ferramenta = {f.__name__: f for f in tools}[nome]
-        on_message({"content": [{"type": "toolCallRequest", "toolCallRequest": {
-            "name": nome, "id": "call_1", "arguments": argumentos}}]})
-        on_message({"content": [{"type": "toolCallResult", "toolCallId": "call_1",
-                                "content": ferramenta(**argumentos)}]})
-        on_message({"content": [{"type": "text", "text": texto_final}]})
-    return _ModeloFalso(ao_atuar)
+    return eventos, on_event
 
 
 def test_turno_chama_a_ferramenta_e_reporta_cada_evento_na_ordem(loja, monkeypatch):
     pid = _projeto(loja)
     final = "Abertura colocada na timeline."
-    modelo = _turno_chamando("add_timeline_text", {"project_id": pid, "text": "Abertura"}, final)
-    cliente = _instala_cliente(monkeypatch, _ClienteFalso(_LlmFalso(carregados=[modelo])))
+    argumentos = {"project_id": pid, "text": "Abertura"}
+    rodadas = [
+        resposta_de(chamadas=(chamada_de("add_timeline_text", argumentos),)),
+        resposta_de(final),
+    ]
+    with ServidorLLM(rodadas) as srv:
+        apontar_provedor(monkeypatch, srv.base_url)
+        eventos, on_event = _recolher()
+        resposta = _roda(timeline_agent.run_timeline_turn(
+            pid, "põe um título de abertura", on_event))
 
-    eventos: list[dict] = []
-
-    async def on_event(evento):
-        eventos.append(evento)
-
-    resposta = _roda(timeline_agent.run_timeline_turn(pid, "põe um título de abertura", on_event))
     assert resposta == final
-    assert cliente.fechado is True
     assert [e["kind"] for e in eventos] == ["tool_call", "tool_result", "text", "answer"]
-    assert eventos[0]["name"] == "add_timeline_text"
-    assert eventos[0]["args"] == {"project_id": pid, "text": "Abertura"}
+    assert eventos[0]["args"] == argumentos
     assert eventos[1]["name"] == "add_timeline_text", "o resultado é entregue com o nome da chamada"
     assert json.loads(eventos[1]["result"])["ok"] is True
     assert eventos[3]["duration"] >= 0
     assert len(_faixa(loja.get(pid), "t1")["clips"]) == 1
 
 
+def test_a_ferramenta_volta_para_o_modelo_no_papel_tool(loja, monkeypatch):
+    """O contrato do wire: id da chamada, papel tool e as definições no pedido."""
+    pid = _projeto(loja)
+    rodadas = [
+        resposta_de(chamadas=(chamada_de("add_timeline_marker", {"project_id": pid, "time": 2.5}),)),
+        resposta_de("Marcador em 00:00:02.5."),
+    ]
+    with ServidorLLM(rodadas) as srv:
+        apontar_provedor(monkeypatch, srv.base_url)
+        _roda(timeline_agent.run_timeline_turn(pid, "marca aos 2,5s", _sem_eventos))
+
+    primeiro, segundo = srv.pedidos[0]["json"], srv.pedidos[1]["json"]
+    nomes = {d["function"]["name"] for d in primeiro["tools"]}
+    assert {"inspect_edit_project", "add_timeline_marker", "render_timeline"} <= nomes
+    assert primeiro["tool_choice"] == "auto"
+    assert primeiro["model"] == "qwen-3.5-27b"
+    mensagens = segundo["messages"]
+    assert [m["role"] for m in mensagens] == ["system", "user", "assistant", "tool"]
+    assert mensagens[2]["tool_calls"][0]["id"] == "call_1"
+    assert mensagens[3]["tool_call_id"] == "call_1"
+    assert json.loads(mensagens[3]["content"])["ok"] is True
+
+
+def test_o_roster_de_modelos_e_um_pedido_por_turno_nao_por_rodada(loja, monkeypatch):
+    """Um 27B na VRAM: cada GET /models é grátis, mas o turno tem 12 rodadas."""
+    pid = _projeto(loja)
+    mesma = resposta_de(chamadas=(chamada_de("add_timeline_marker", {"project_id": pid, "time": 1}),))
+    with ServidorLLM(mesma) as srv:
+        apontar_provedor(monkeypatch, srv.base_url)
+        _roda(timeline_agent.run_timeline_turn(pid, "marca tudo", _sem_eventos))
+
+    posts = [p for p in srv.pedidos if p["path"].endswith("/chat/completions")]
+    assert len(posts) == ai_ferramentas.TETO_RODADAS, "uma rodada por resposta do modelo"
+    assert srv.consultas.count("/v1/models") == 1, "o roster é resolvido uma vez, não a cada rodada"
+
+
+def test_a_ultima_rodada_tira_as_ferramentas_e_exige_um_resumo(loja, monkeypatch):
+    """Sem ferramentas o modelo não pode mexer de novo: ele tem que responder."""
+    pid = _projeto(loja)
+    mesma = resposta_de(chamadas=(chamada_de("add_timeline_marker", {"project_id": pid, "time": 1}),))
+    with ServidorLLM(mesma) as srv:
+        apontar_provedor(monkeypatch, srv.base_url)
+        eventos, on_event = _recolher()
+        resposta = _roda(timeline_agent.run_timeline_turn(pid, "marca tudo", on_event))
+
+    ultimo = srv.pedidos[-1]["json"]
+    assert "tools" not in ultimo
+    assert resposta == "A IA terminou sem texto de resposta."
+    assert eventos[-1]["kind"] == "answer"
+    assert sum(1 for e in eventos if e["kind"] == "tool_result") == ai_ferramentas.TETO_RODADAS - 1
+
+
 def test_turno_de_ferramenta_recusada_nao_edita_nem_esconde_o_motivo(loja, monkeypatch):
     pid = _projeto(loja)
-    modelo = _turno_chamando(
-        "delete_timeline_clip", {"project_id": pid, "clip_id": "c_qualquer"}, "preciso de aval")
-    _instala_cliente(monkeypatch, _ClienteFalso(_LlmFalso(carregados=[modelo])))
+    rodadas = [
+        resposta_de(chamadas=(chamada_de(
+            "delete_timeline_clip", {"project_id": pid, "clip_id": "c_qualquer"}),)),
+        resposta_de("preciso de aval"),
+    ]
+    with ServidorLLM(rodadas) as srv:
+        apontar_provedor(monkeypatch, srv.base_url)
+        eventos, on_event = _recolher()
+        _roda(timeline_agent.run_timeline_turn(pid, "apaga tudo", on_event))
 
-    eventos: list[dict] = []
-
-    async def on_event(evento):
-        eventos.append(evento)
-
-    _roda(timeline_agent.run_timeline_turn(pid, "apaga tudo", on_event))
     resultado = json.loads(eventos[1]["result"])
     assert resultado["requires_confirmation"] is True
     assert _faixa(loja.get(pid), "t1")["clips"] == []
@@ -610,16 +605,16 @@ def test_turno_de_ferramenta_recusada_nao_edita_nem_esconde_o_motivo(loja, monke
 def test_turno_guarda_a_conversa_por_projeto_e_o_reset_escolhe_o_escopo(loja, monkeypatch):
     um = _projeto(loja, "Um")
     dois = _projeto(loja, "Dois")
-    modelo = _turno_chamando("add_timeline_marker", {"project_id": um, "time": 1}, "ok")
-    _instala_cliente(monkeypatch, _ClienteFalso(_LlmFalso(carregados=[modelo])))
+    with ServidorLLM(resposta_de("pronto")) as srv:
+        apontar_provedor(monkeypatch, srv.base_url)
+        _roda(timeline_agent.run_timeline_turn(um, "oi", _sem_eventos))
+        assert set(timeline_agent._chats) == {um}
+        _roda(timeline_agent.run_timeline_turn(dois, "oi", _sem_eventos))
+        assert timeline_agent._chats[um] is not timeline_agent._chats[dois]
 
-    async def silencioso(evento):
-        return None
-
-    _roda(timeline_agent.run_timeline_turn(um, "marcador", silencioso))
-    assert set(timeline_agent._chats) == {um}
-    _roda(timeline_agent.run_timeline_turn(dois, "marcador", silencioso))
-    assert timeline_agent._chats[um] is not timeline_agent._chats[dois]
+        antes = len(timeline_agent._chats[um])
+        _roda(timeline_agent.run_timeline_turn(um, "de novo", _sem_eventos))
+        assert len(timeline_agent._chats[um]) == antes + 2, "o turno novo junta ao histórico"
 
     timeline_agent.reset_chat(um)
     assert set(timeline_agent._chats) == {dois}
@@ -629,180 +624,106 @@ def test_turno_guarda_a_conversa_por_projeto_e_o_reset_escolhe_o_escopo(loja, mo
 
 def test_turno_cadastra_o_contexto_do_projeto_na_mensagem_do_usuario(loja, monkeypatch):
     pid = _projeto(loja, "Aula de física")
-    visto: dict = {}
+    with ServidorLLM(resposta_de("ok")) as srv:
+        apontar_provedor(monkeypatch, srv.base_url)
+        _roda(timeline_agent.run_timeline_turn(pid, "analisa", _sem_eventos))
 
-    def texto_da(mensagem) -> str:
-        # o SDK 1.5.0 não expõe get_messages(); o histórico vive em _messages
-        return " ".join(str(p.get("text", "")) for p in _partes(mensagem))
-
-    async def guardar(chat, tools, on_message):
-        visto["system"] = texto_da(chat._messages[0])
-        visto["user"] = texto_da(chat._messages[1])
-
-    _instala_cliente(monkeypatch, _ClienteFalso(_LlmFalso(carregados=[_ModeloFalso(guardar)])))
-
-    _roda(timeline_agent.run_timeline_turn(pid, "analisa", _sem_eventos))
-    assert pid in visto["user"]
-    assert "Aula de física" in visto["user"]
-    assert "1280x720" in visto["user"]
-    assert "analisa" in visto["user"]
-    assert "inspect_edit_project" in visto["system"]
+    mensagens = srv.pedidos[0]["json"]["messages"]
+    assert mensagens[0]["role"] == "system"
+    assert "inspect_edit_project" in mensagens[0]["content"]
+    usuario = mensagens[1]["content"]
+    assert pid in usuario
+    assert "Aula de física" in usuario
+    assert "1280x720" in usuario
+    assert "analisa" in usuario
 
 
 def test_turno_sem_texto_do_modelo_devolve_aviso_em_lugar_de_resposta_vazia(loja, monkeypatch):
-    async def sem_fala(chat, tools, on_message):
-        return None
-
-    _instala_cliente(monkeypatch, _ClienteFalso(
-        _LlmFalso(carregados=[_ModeloFalso(sem_fala)])))
     pid = _projeto(loja)
+    with ServidorLLM(resposta_de("")) as srv:
+        apontar_provedor(monkeypatch, srv.base_url)
+        eventos, on_event = _recolher()
+        resposta = _roda(timeline_agent.run_timeline_turn(pid, "oi", on_event))
 
-    eventos: list[dict] = []
-
-    async def on_event(evento):
-        eventos.append(evento)
-
-    resposta = _roda(timeline_agent.run_timeline_turn(pid, "oi", on_event))
     assert resposta == "A IA terminou sem texto de resposta."
     assert eventos[-1]["kind"] == "answer"
+    assert eventos[-1]["text"] == resposta
 
 
-def test_turno_reporta_lm_studio_fora_do_ar_com_o_que_abrir(loja, monkeypatch):
-    _instala_cliente(monkeypatch, _ClienteFalso(
-        _LlmFalso(),
-        erro_entrada=ConnectionRefusedError("[WinError 10061] Nenhuma conexão pôde ser feita")))
+def test_turno_de_provedor_fora_do_ar_diz_qual_servidor_abrir(loja, monkeypatch):
     pid = _projeto(loja)
+    apontar_provedor(monkeypatch, f"http://127.0.0.1:{porta_livre()}/v1")
 
     with pytest.raises(timeline_agent.TimelineAgentError) as info:
         _roda(timeline_agent.run_timeline_turn(pid, "corte o clipe", _sem_eventos))
-    assert "LM Studio não acessível" in str(info.value)
-    assert "Developer" in str(info.value)
+    assert "inacessível" in str(info.value)
+    assert "lms server start" in str(info.value)
 
 
-def test_turno_traduz_a_recusa_de_token_deformada_pelo_sdk(loja, monkeypatch):
-    """O SDK 1.5.0 esconde a recusa de token num ValueError genérico."""
-    _instala_cliente(monkeypatch, _ClienteFalso(
-        _LlmFalso(), erro_entrada=ValueError("dictionary update sequence element #0")))
+def test_turno_de_servidor_que_exige_token_diz_a_variavel_faltando(loja, monkeypatch):
+    """Um 401 tem que nomear a variável — nunca o valor do token."""
     pid = _projeto(loja)
+    with ServidorLLM(resposta_de("oi"), token="sk-falso-marcador-de-teste") as srv:
+        apontar_provedor(monkeypatch, srv.base_url)
+        with pytest.raises(timeline_agent.TimelineAgentError) as info:
+            _roda(timeline_agent.run_timeline_turn(pid, "corte", _sem_eventos))
 
-    with pytest.raises(timeline_agent.TimelineAgentError) as info:
-        _roda(timeline_agent.run_timeline_turn(pid, "corte", _sem_eventos))
-    assert "autenticação" in str(info.value)
-    assert "127.0.0.1" in str(info.value)
+    assert "exigiu autenticação" in str(info.value)
+    assert "CLIPMIND_LLM_API_KEY" in str(info.value)
+    assert "sk-falso" not in str(info.value)
 
 
-def test_turno_sem_modelo_baixado_manda_baixar_na_aba_discover(loja, monkeypatch):
-    _instala_cliente(monkeypatch, _ClienteFalso(_LlmFalso()))
+def test_turno_de_servidor_sem_modelo_aponta_o_comando_de_escolha(loja, monkeypatch):
     pid = _projeto(loja)
+    with ServidorLLM(resposta_de("oi"), modelos=()) as srv:
+        apontar_provedor(monkeypatch, srv.base_url)
+        with pytest.raises(timeline_agent.TimelineAgentError) as info:
+            _roda(timeline_agent.run_timeline_turn(pid, "corte", _sem_eventos))
 
-    with pytest.raises(timeline_agent.TimelineAgentError) as info:
-        _roda(timeline_agent.run_timeline_turn(pid, "corte", _sem_eventos))
-    assert "Nenhum modelo de linguagem baixado" in str(info.value)
-    assert "Discover" in str(info.value)
+    assert "Nenhum modelo disponível" in str(info.value)
+    assert "engine.ai_provedores --usar" in str(info.value)
 
 
-def test_dois_modelos_baixados_sem_nenhum_carregado_pedem_escolha_explicita(loja, monkeypatch):
-    class _Baixado:
-        def __init__(self, chave):
-            self.model_key = chave
-
-    # _resolve_llm filtra por isinstance(m, lms.AsyncDownloadedLlm); trocando a
-    # classe pelo stub o teste simula o SDK sem construir um objeto real.
-    monkeypatch.setattr(lms, "AsyncDownloadedLlm", _Baixado)
+def test_turno_de_modelo_inexistente_lista_o_que_o_servidor_tem(loja, monkeypatch):
     pid = _projeto(loja)
-    llm = _LlmFalso(baixados=[_Baixado("qwen/um"), _Baixado("qwen/dois")])
-    _instala_cliente(monkeypatch, _ClienteFalso(llm))
+    roster = ("qwen/qwen3.8-27b", "llama/llama-4-scout")
+    with ServidorLLM(resposta_de("oi"), modelos=roster) as srv:
+        apontar_provedor(monkeypatch, srv.base_url, modelo="qwen/nao-baixado")
+        with pytest.raises(timeline_agent.TimelineAgentError) as info:
+            _roda(timeline_agent.run_timeline_turn(pid, "corte", _sem_eventos))
 
-    with pytest.raises(timeline_agent.TimelineAgentError) as info:
-        _roda(timeline_agent.run_timeline_turn(pid, "corte", _sem_eventos))
-    assert "CLIPMIND_MODEL" in str(info.value)
-    assert "qwen/um" in str(info.value) and "qwen/dois" in str(info.value)
-
-
-def test_descoberta_carrega_o_unico_modelo_baixado_com_o_contexto_configurado(
-    loja, monkeypatch
-):
-    class _Baixado:
-        model_key = "qwen/qwen3.8-27b"
-
-    monkeypatch.setattr(lms, "AsyncDownloadedLlm", _Baixado)
-    monkeypatch.setattr(agent, "CONTEXT_LENGTH", 8192)
-
-    async def sem_edicao(chat, tools, on_message):
-        return None
-
-    modelo = _ModeloFalso(sem_edicao)
-    llm = _LlmFalso(baixados=[_Baixado()], modelo=modelo)
-    _instala_cliente(monkeypatch, _ClienteFalso(llm))
-    pid = _projeto(loja)
-
-    _roda(timeline_agent.run_timeline_turn(pid, "só pensar", _sem_eventos))
-    assert llm.carga["key"] == "qwen/qwen3.8-27b"
-    assert llm.carga["config"] == {"contextLength": 8192}
-    assert callable(llm.carga["on_load_progress"])
-
-
-def test_modelo_configurado_inexistente_lista_os_baixados(loja, monkeypatch):
-    llm = _LlmFalso(
-        baixados=[SimpleNamespace(model_key="qwen/qwen3.8-27b")],
-        erro_modelo=lms.LMStudioModelNotFoundError("não tem"),
-    )
-    _instala_cliente(monkeypatch, _ClienteFalso(llm), modelo_nome="qwen/nao-baixado")
-    pid = _projeto(loja)
-
-    with pytest.raises(timeline_agent.TimelineAgentError) as info:
-        _roda(timeline_agent.run_timeline_turn(pid, "corte", _sem_eventos))
     assert "qwen/nao-baixado" in str(info.value)
-    assert "não existe no LM Studio" in str(info.value)
-    assert "qwen/qwen3.8-27b" in str(info.value)
+    assert "não está no servidor" in str(info.value)
+    assert all(available in str(info.value) for available in roster)
 
 
-def test_turno_estoura_o_prazo_e_libera_a_interface(loja, monkeypatch):
-    async def lento(chat, tools, on_message):
-        await asyncio.sleep(1)
-
-    cliente = _instala_cliente(monkeypatch, _ClienteFalso(
-        _LlmFalso(carregados=[_ModeloFalso(lento)])))
-    monkeypatch.setattr(timeline_agent, "TURN_TIMEOUT", 0.05)
+def test_o_modelo_salvo_no_provedor_e_o_que_vai_em_cada_rodada(loja, monkeypatch):
     pid = _projeto(loja)
+    roster = ("qwen-3.5-27b", "qwen/qwen3.8-27b")
+    rodadas = [
+        resposta_de(chamadas=(chamada_de("add_timeline_marker", {"project_id": pid, "time": 1}),)),
+        resposta_de("ok"),
+    ]
+    with ServidorLLM(rodadas, modelos=roster) as srv:
+        apontar_provedor(monkeypatch, srv.base_url, modelo="qwen/qwen3.8-27b")
+        _roda(timeline_agent.run_timeline_turn(pid, "marca", _sem_eventos))
 
-    with pytest.raises(timeline_agent.TimelineAgentError) as info:
-        _roda(timeline_agent.run_timeline_turn(pid, "faz um resumo longo", _sem_eventos))
-    assert "interrompido" in str(info.value)
-    assert "tente de novo com um pedido menor" in str(info.value)
-    assert cliente.fechado is True
+    posts = [p["json"]["model"] for p in srv.pedidos if p["path"].endswith("/chat/completions")]
+    assert posts == ["qwen/qwen3.8-27b", "qwen/qwen3.8-27b"]
 
 
-def test_turno_apos_o_prazo_mantem_o_que_o_modelo_ja_disse(loja, monkeypatch):
-    async def fala_e_dorme(chat, tools, on_message):
-        on_message({"content": [{"type": "text", "text": "Cortei a primeira parte."}]})
-        await asyncio.sleep(1)
-
-    _instala_cliente(monkeypatch, _ClienteFalso(
-        _LlmFalso(carregados=[_ModeloFalso(fala_e_dorme)])))
-    monkeypatch.setattr(timeline_agent, "TURN_TIMEOUT", 0.05)
+def test_turno_de_servidor_lento_nao_trava_a_interface_e_diz_o_prazo(loja, monkeypatch):
+    """Um 27B carregando é prazo estourado, não servidor fora do ar."""
     pid = _projeto(loja)
+    with ServidorLLM(resposta_de("oi"), demora=1.0) as srv:
+        apontar_provedor(monkeypatch, srv.base_url)
+        monkeypatch.setattr(timeline_agent, "TURN_TIMEOUT", 0.2)
+        with pytest.raises(timeline_agent.TimelineAgentError) as info:
+            _roda(timeline_agent.run_timeline_turn(pid, "faz um resumo longo", _sem_eventos))
 
-    with pytest.raises(timeline_agent.TimelineAgentError):
-        _roda(timeline_agent.run_timeline_turn(pid, "continua", _sem_eventos))
-    historico = [str(m) for m in timeline_agent._chats[pid]._messages]
-    assert any("Cortei a primeira parte." in m for m in historico)
-
-
-def test_turno_devolve_erro_legivel_em_lugar_de_rastreio_para_a_interface(
-    loja, monkeypatch
-):
-    async def explode(chat, tools, on_message):
-        raise RuntimeError("boom bem interno de editor_api")
-
-    _instala_cliente(monkeypatch, _ClienteFalso(
-        _LlmFalso(carregados=[_ModeloFalso(explode)])))
-    pid = _projeto(loja)
-
-    with pytest.raises(timeline_agent.TimelineAgentError) as info:
-        _roda(timeline_agent.run_timeline_turn(pid, "vai", _sem_eventos))
-    assert "boom bem interno" in str(info.value)
-    assert "Traceback" not in str(info.value)
+    assert "não respondeu em" in str(info.value)
+    assert "inacessível" not in str(info.value)
+    assert "--timeout" in str(info.value)
 
 
 def test_turno_em_projeto_inexistente_nao_chega_a_falar_com_o_modelo(loja):

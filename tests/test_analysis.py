@@ -16,9 +16,9 @@ acontecer em `atrim`, dentro do filtro.
 
 import pytest
 
-import editor_analysis
+from engine import editor_analysis
 from conftest import MEDIA, requires_media
-from editor_project import (
+from engine.editor_project import (
     ProjectError,
     add_clip,
     add_marker,
@@ -446,7 +446,7 @@ def test_analyze_recusa_clipe_inexistente(store):
 
 @requires_media
 def test_analyze_recusa_titulo_e_legenda(store):
-    from editor_project import add_text_clip
+    from engine.editor_project import add_text_clip
 
     projeto = store.create("Só Texto")
     with store.edit(projeto["id"], "título") as vivo:
@@ -625,7 +625,7 @@ def client():
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    import editor_api
+    from engine import editor_api
 
     app = FastAPI()
     app.include_router(editor_api.router)
@@ -680,7 +680,7 @@ def test_rota_de_analise_com_apply_grava_e_mostra_o_que_veio_do_projeto(client, 
 
 @requires_media
 def test_rota_de_analise_com_apply_emite_o_evento_que_a_interface_escuta(client, projeto_http, monkeypatch):
-    import editor_api
+    from engine import editor_api
 
     eventos: list[dict] = []
 

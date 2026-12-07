@@ -1,15 +1,14 @@
 """
 Agente de IA especializado na timeline do ClipMind.
 
-Usa o mesmo SDK oficial do LM Studio do agente principal, mas com um conjunto
-menor de ferramentas focadas em projeto, cortes, títulos, legendas, validação
-e renderização. Cada ferramenta valida os parâmetros no motor da timeline; a
-IA nunca executa FFmpeg diretamente.
+Compartilha com o agente principal o laço de ferramentas de
+`engine.ai_ferramentas`, mas com um conjunto menor de ferramentas focadas em
+projeto, cortes, títulos, legendas, validação e renderização. Cada ferramenta
+valida os parâmetros no motor da timeline; a IA nunca executa FFmpeg diretamente.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
@@ -17,18 +16,12 @@ import time
 from contextlib import contextmanager
 from typing import Optional
 
-import lmstudio as lms
-from lmstudio import AsyncClient, Chat
-
-import editor_analysis
-import editor_skills
-from agent import (
-    _client_kwargs,
-    _forward,
-    _is_masked_auth_failure,
-    _resolve_llm,
-)
-from editor_project import (
+from engine import ai_ferramentas
+from engine import editor_analysis
+from engine import editor_skills
+from engine import llm
+from engine.ai_provedores import ProvedorError
+from engine.editor_project import (
     ProjectError,
     STORE,
     add_clip,
@@ -55,7 +48,7 @@ from editor_project import (
     trim_clip,
     validate_project,
 )
-from editor_render import MANAGER, RenderError
+from engine.editor_render import MANAGER, RenderError
 
 
 class TimelineAgentError(RuntimeError):
@@ -797,13 +790,18 @@ Skills disponíveis (carregue só as relevantes):
 """
 
 
-_chats: dict[str, Chat] = {}
+_chats: dict[str, list[dict]] = {}
 
 logger = logging.getLogger("clipmind.timeline_agent")
 
 # Um turno completo pode ter várias rodadas de LLM em GPU local; o padrão é
 # generoso e pode ser reduzido com CLIPMIND_TURN_TIMEOUT.
 TURN_TIMEOUT = float(os.getenv("CLIPMIND_TURN_TIMEOUT", "900"))
+
+
+def novo_historico() -> list[dict]:
+    """A conversa de um projeto zerada: o prompt de sistema na frente."""
+    return [{"role": "system", "content": _system_prompt()}]
 
 
 def reset_chat(project_id: str = "") -> None:
@@ -820,70 +818,29 @@ async def run_timeline_turn(
     on_event,
 ) -> str:
     """Executa um turno do agente de timeline com tool calling real."""
-    chat = _chats.get(project_id)
-    if chat is None:
-        chat = Chat(_system_prompt())
-        _chats[project_id] = chat
-
     projeto = STORE.get(project_id)
+    historico = _chats.setdefault(project_id, novo_historico())
     contexto = (
         f"(Projeto ativo: {projeto['id']} — {projeto['name']}; "
         f"{projeto['settings']['width']}x{projeto['settings']['height']} @ "
         f"{projeto['settings']['fps']} fps. project_id vazio usa este projeto.)\n\n"
     )
-    chat.add_user_message(contexto + user_text)
 
+    inicio = time.monotonic()
     try:
-        pendentes: list[asyncio.Future] = []
-        resposta_final = ""
-        inicio = time.monotonic()
-
-        async def capturar(event: dict) -> None:
-            nonlocal resposta_final
-            if event.get("kind") == "text":
-                resposta_final = event["text"]
-            await on_event(event)
-
-        try:
-            async with AsyncClient(**_client_kwargs()) as client:
-                llm = await _resolve_llm(client, capturar, pendentes)
-                await asyncio.wait_for(
-                    llm.act(
-                        chat,
-                        TOOLS,
-                        on_message=lambda message: _forward(message, capturar, pendentes),
-                    ),
-                    timeout=TURN_TIMEOUT,
-                )
-                if pendentes:
-                    await asyncio.gather(*pendentes)
-        except asyncio.TimeoutError:
-            if resposta_final:
-                chat.add_assistant_response(resposta_final)
-            raise TimelineAgentError(
-                f"O turno foi interrompido após {TURN_TIMEOUT:.0f}s sem concluir. "
-                "A IA pode ter parado de responder; tente de novo com um pedido menor."
-            ) from None
-        if not resposta_final:
-            resposta_final = "A IA terminou sem texto de resposta."
-        duracao = time.monotonic() - inicio
-        logger.info("turno de %s concluído em %.1fs", project_id, duracao)
-        await on_event({"kind": "answer", "text": resposta_final, "duration": round(duracao, 1)})
-        return resposta_final
-    except Exception as e:
-        if _is_masked_auth_failure(e):
-            from agent import AUTH_HINT
-            raise TimelineAgentError(AUTH_HINT) from e
-        texto = str(e).lower()
-        sem_conexao = (
-            isinstance(e, (ConnectionError, OSError, lms.LMStudioTimeoutError,
-                           lms.LMStudioClientError, lms.LMStudioWebsocketError))
-            or "not reachable" in texto
-            or "is lm studio running" in texto
+        resposta = await ai_ferramentas.rodar_turno(
+            historico=historico,
+            fns=TOOLS,
+            on_event=on_event,
+            texto=user_text,
+            contexto=contexto,
+            prazo=TURN_TIMEOUT,
         )
-        if sem_conexao:
-            raise TimelineAgentError(
-                "LM Studio não acessível. Abra o LM Studio e inicie o servidor "
-                "(aba Developer). Detalhe: " + str(e)[:200]
-            ) from e
+    except (ai_ferramentas.PrazoEsgotado, llm.LlError, ProvedorError) as e:
         raise TimelineAgentError(str(e)) from e
+
+    final = resposta or "A IA terminou sem texto de resposta."
+    duracao = time.monotonic() - inicio
+    logger.info("turno de %s concluído em %.1fs", project_id, duracao)
+    await on_event({"kind": "answer", "text": final, "duration": round(duracao, 1)})
+    return final

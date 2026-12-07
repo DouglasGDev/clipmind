@@ -151,6 +151,20 @@
                 </section>
 
                 <section class="tab-panel" id="panel-ai">
+                    <div class="ai-pick" id="ai-pick">
+                        <label class="ed-field">Provedor
+                            <select id="ai-provider" aria-label="Provedor de IA"></select>
+                        </label>
+                        <label class="ed-field">Modelo
+                            <input id="ai-model" list="ai-model-list" aria-label="Modelo de IA"
+                                   autocomplete="off" spellcheck="false" disabled>
+                            <datalist id="ai-model-list"></datalist>
+                        </label>
+                        <div class="ai-pick-foot">
+                            <span id="ai-token" class="ai-token"></span>
+                            <button id="ai-apply" class="btn btn-small" type="button" disabled>Aplicar</button>
+                        </div>
+                    </div>
                     <div class="chat-head">
                         <span id="chat-state">pronta</span>
                         <button id="chat-reset" class="btn btn-small btn-ghost" type="button">Nova conversa</button>

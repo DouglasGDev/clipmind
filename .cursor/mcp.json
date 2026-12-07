@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "clipmind": {
+      "command": "python",
+      "args": ["-m", "engine.mcp_server"]
+    }
+  }
+}

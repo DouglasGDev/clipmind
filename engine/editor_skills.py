@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 from typing import Optional
 
-from editor_project import ProjectError
+from engine.editor_project import ProjectError
 
 SKILLS_DIR = Path("./skills")
 MAX_SKILL_CHARS = 16000

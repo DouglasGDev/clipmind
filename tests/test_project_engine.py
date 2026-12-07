@@ -5,12 +5,14 @@ Cobrem conversão de tempo, operações de corte (split/move/trim/slip/slide/rol
 validação de colisões, undo/redo, persistência em disco e versões.
 """
 
+import json
 import shutil
 
 import pytest
 
 from conftest import MEDIA, requires_media
-from editor_project import (
+from engine.editor_project import (
+    ARQUIVO_TEMPLATES,
     ProjectError,
     ProjectStore,
     add_clip,
@@ -36,9 +38,11 @@ from editor_project import (
     remove_marker,
     roll_edit,
     set_clip_properties,
+    set_project_settings,
     slip_clip,
     slide_clip,
     split_clip,
+    templates_de_fundo,
     trim_clip,
     validate_project,
 )
@@ -467,6 +471,72 @@ def test_fades_maiores_que_o_clipe_sao_rejeitados(store):
     with store.edit(projeto["id"], "fades") as vivo:
         with pytest.raises(ProjectError, match="fades"):
             set_clip_properties(vivo, clipe["id"], fade_in=1.5, fade_out=1.5)
+
+
+# ------------------------------------------------------------ fundo do projeto
+
+
+def test_templates_de_fundo_vem_do_catalogo_do_nucleo():
+    """
+    O motor só aceita o que o núcleo desenha, e a lista é lida do mesmo JSON que
+    o React importa — um template novo só existe para os dois lados de uma vez.
+    """
+    nomes = templates_de_fundo()
+    assert nomes == ["aurora", "brasa", "floresta"]
+    catalogo = json.loads(ARQUIVO_TEMPLATES.read_text(encoding="utf-8"))
+    assert nomes == list(catalogo)
+    for nome in nomes:
+        paleta = catalogo[nome]
+        assert len(paleta["base"]) == 2, f"{nome}: o gradiente base precisa de duas cores"
+        assert paleta["manchas"], f"{nome}: sem manchas não há motion graphics"
+        for mancha in paleta["manchas"]:
+            assert set(mancha) >= {
+                "cor", "opacidade", "x", "y", "raio", "orbita", "periodo", "fase"
+            }, f"{nome}: mancha sem os campos que background.ts lê"
+
+
+def test_background_valida_o_nome_e_grava_o_objeto(store):
+    projeto = store.create("Com fundo")
+    with store.edit(projeto["id"], "fundo") as vivo:
+        set_project_settings(vivo, background="Aurora ")
+        assert vivo["settings"]["background"] == {"template": "aurora"}
+
+
+def test_background_desconhecido_aponta_as_opcoes(store):
+    projeto = store.create("Fundo inválido")
+    with store.edit(projeto["id"], "fundo") as vivo:
+        with pytest.raises(ProjectError, match="Template de fundo desconhecido") as erro:
+            set_project_settings(vivo, background="neon")
+    assert "aurora" in str(erro.value)
+    assert "background" not in vivo["settings"]
+
+
+@pytest.mark.parametrize("valor", ["none", "NENHUM", "  "])
+def test_background_vazio_remove_a_camada(store, valor):
+    projeto = store.create("Sem fundo")
+    with store.edit(projeto["id"], "liga") as vivo:
+        set_project_settings(vivo, background="brasa")
+    with store.edit(projeto["id"], "desliga") as vivo:
+        set_project_settings(vivo, background=valor)
+        assert "background" not in vivo["settings"]
+
+
+def test_background_persiste_e_desfaz_com_o_undo(store, tmp_path):
+    projeto = store.create("Fundo no disco")
+    pid = projeto["id"]
+    with store.edit(pid, "fundo") as vivo:
+        set_project_settings(vivo, background="floresta")
+
+    reaberto = ProjectStore(root=tmp_path / "projects").get(pid)
+    assert reaberto["settings"]["background"]["template"] == "floresta"
+    # A chave nova é inerte para a validação: os mesmos problemas do projeto sem ela.
+    com_fundo = validate_project(reaberto)
+    with store.edit(pid, "sem fundo") as vivo:
+        set_project_settings(vivo, background="none")
+    assert validate_project(store.get(pid)) == com_fundo
+
+    depois = store.undo(pid)
+    assert depois["settings"]["background"]["template"] == "floresta"
 
 
 # ------------------------------------------------------------- marcadores

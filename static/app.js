@@ -768,18 +768,18 @@ async function checkAgentStatus() {
     try {
         const response = await fetch('/agent-status');
         const status = await response.json();
-        if (status.connected && status.has_matching_model) {
+        if (status.connected && status.models_total) {
             badge.textContent = `IA conectada · ${status.model}`;
             badge.className = 'status ok';
-            badge.title = status.model;
+            badge.title = `${status.provider} · ${(status.models || []).join(', ')}`;
         } else if (status.connected) {
-            badge.textContent = 'IA conectada · modelo não encontrado';
+            badge.textContent = 'IA conectada · nenhum modelo';
             badge.className = 'status warn';
-            badge.title = status.error || `Modelo: ${status.model}`;
+            badge.title = `${status.provider}: aponte um modelo com python -m engine.ai_provedores --usar ${status.provider} --modelo <id>`;
         } else {
             badge.textContent = 'IA desconectada';
             badge.className = 'status fail';
-            badge.title = status.error || 'LM Studio inacessível';
+            badge.title = status.error || 'provedor de IA inacessível';
         }
     } catch {
         badge.textContent = 'Servidor sem resposta';
