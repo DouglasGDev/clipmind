@@ -2,9 +2,10 @@
 
 Motor de vídeo com **Remotion no núcleo** e **IA local no volante**: prompt →
 roteiro → voz Piper → legenda por palavra → composição React → MP4 medido no
-padrão do YouTube, tudo na máquina do criador. Detalhes de design estão em
-[docs/ARQUITETURA.md](docs/ARQUITETURA.md); o estado do projeto em
-[docs/PROGRESSO.md](docs/PROGRESSO.md).
+padrão do YouTube, tudo na máquina do criador. Design em
+[docs/ARQUITETURA.md](docs/ARQUITETURA.md), vídeo por IA em
+[docs/VIDEO_IA.md](docs/VIDEO_IA.md) e ambiente em
+[docs/CONFIGURACAO.md](docs/CONFIGURACAO.md).
 
 ## Onde está o quê
 
@@ -13,9 +14,13 @@ padrão do YouTube, tudo na máquina do criador. Detalhes de design estão em
 | `src/` | núcleo Remotion: `Timeline.tsx`, `components/`, presets do YouTube em `formats/youtube.ts` |
 | `scripts/render.ts` | exportação do núcleo (vídeo, `--frame` único, `--safe-zones`) |
 | `engine/` | Python: `pipeline.py`, `editor_*.py`, `llm.py`, `delivery.py`, `timeline_agent.py`, `skills_install.py`, `qualidade_visual.py` |
-| `engine/visual_ia.py` | animação (AnimateDiff-Lightning) ou imagem + push-in por cena, na GPU AMD, montada pelo FFmpeg |
+| `engine/visual_ia.py` | porta leve `--visual imagem`: um quadro SD1.5 na GPU e o push-in do FFmpeg |
 | `engine/qualidade_visual.py` | as duas réguas do clipe entregue (movimento e deriva de paleta) que dizem se a animação segurou |
-| `skills/` | **fonte** do catálogo — 23 `SKILL.md` versionados |
+| `engine/serie.py`, `engine/serie_api.py` | séries: elenco, cenários, vozes, roteiro padrão, memória da história e a fila da página `/series` |
+| `engine/video_ia.py`, `engine/comfy*.py`, `engine/traducao.py` | vídeo por IA (FLUX.2 klein + Wan 2.2; S2V para a boca acompanhar a voz) num ComfyUI local, ao lado do repositório ou em `CLIPMIND_COMFYUI_DIR` |
+| `engine/decupagem.py` | que plano de câmera mostra cada fala (geral, médio, ombro, close, reação) e o lado de cada personagem |
+| `engine/vozes.py`, `engine/qwen_tts_worker.py` | vozes por personagem: criadas pela descrição (Qwen3-TTS, ambiente `ComfyUI/.venv-tts`), Kokoro e Piper |
+| `skills/` | **fonte** do catálogo — 24 `SKILL.md` versionados |
 | `.claude/skills/`, `.agents/skills/` | cópias lidas pelos agentes (as suas + as 14 oficiais do Remotion) |
 | `templates/`, `static/` | editor web (`/editor`) e a interface clássica |
 | `tests/` | `pytest` (Python) e `vitest` (TypeScript) |
@@ -36,9 +41,9 @@ padrão do YouTube, tudo na máquina do criador. Detalhes de design estão em
 | Fazer | Comando |
 | --- | --- |
 | Vídeo a partir de um prompt | `python -m engine.pipeline "ideia" --segundos 40` |
-| Short com animação por cena na GPU | `python -m engine.pipeline --roteiro arquivo.txt --visual video` |
-| Short por still forte + SVD-XT (25 quadros, ~2 h de placa) | `python -m engine.pipeline --roteiro arquivo.txt --visual video --movimento svd` |
-| Rodar a GPU de verdade | `.venv-rocm/Scripts/python.exe` — ver "O interpretador da GPU" |
+| Criar e continuar uma série | página `/series`, ou `python -m engine.serie --help` (skill `serie-episodios`) |
+| Short com vídeo por IA em cada cena | `python -m engine.pipeline --roteiro arquivo.txt --visual ia` |
+| Short com imagem + push-in (sem ComfyUI) | `python -m engine.pipeline --roteiro arquivo.txt --visual imagem` |
 | Studio no projeto | `npm run dev` (rode `npm run media` junto — página http não lê `file://`) |
 | Exportar | `npm run render:project -- projects/<id>/project.json` |
 | Conferir um quadro | `npm run render:project -- projects/<id>/project.json qa.png --frame 45` |
@@ -49,24 +54,12 @@ padrão do YouTube, tudo na máquina do criador. Detalhes de design estão em
 | Ver o que o LLM responde | `python -m engine.llm` |
 | Reinstalar as skills nos agentes | `python -m engine.skills_install` |
 
-## O interpretador da GPU
+## A GPU
 
-`_resolver_movimento("auto")` escolhe o módulo de movimento pela pilha do processo, não por
-configuração: `torch.version.hip` presente → AnimateDiff **V3** sobre o toonyou (25 passos,
-guia 8); ausente → **Lightning** sobre o SD1.5 (4 passos, guia 1,0). O `python` do PATH aqui é
-torch 2.4.1+cpu + torch-directml, então cai no Lightning — ~40× mais lento na mesma RX 9060 XT
-e, medido em 2026-12-24, a cena condicionada balança em vez de fazer o gesto do pedido.
-
-**Toda medição de animação e todo `--visual video` usam `.venv-rocm/Scripts/python.exe`:**
-
-```bash
-PYTHONIOENCODING=utf-8 PYTHONPATH=. .venv-rocm/Scripts/python.exe -m engine.pipeline \
-  --roteiro arquivo.txt --visual video
-```
-
-O `montar_visuais` avisa na saída quando o interpretador não é o ROCm; se o aviso apareceu, o
-número daquele run é do Lightning e não descreve o caminho entregue. Gates de teste continuam
-no `python` do PATH — neles a GPU falta e o teste pula com o motivo.
+O vídeo por IA (`--visual ia` e as séries) roda no ComfyUI local, no Python dele
+(`ComfyUI/.venv`, torch com ROCm), então qualquer `python` chama o pipeline. O
+`--visual imagem` roda no próprio processo: ROCm se o interpretador tiver, senão DirectML.
+`--visual video` é um apelido de `ia`. Os gates de teste não usam a GPU.
 
 ## Gates — todos verdes antes de dizer "pronto"
 

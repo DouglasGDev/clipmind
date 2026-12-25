@@ -29,7 +29,8 @@ function pintar(dados) {
     const episodios = series.reduce((n, s) => n + s.episodios, 0);
     const personagens = series.reduce((n, s) => n + s.personagens, 0);
     $("#numeros").innerHTML = [
-        [series.length, "séries"], [personagens, "personagens"], [episodios, "episódios"], [dados.vozes, "vozes"],
+        [series.length, series.length === 1 ? "série" : "séries"], [personagens, personagens === 1 ? "personagem" : "personagens"],
+        [episodios, episodios === 1 ? "episódio" : "episódios"], [dados.vozes, dados.vozes === 1 ? "voz" : "vozes"],
     ].map(([n, rotulo]) => `<div><b>${n}</b><small>${rotulo}</small></div>`).join("");
 
     palco(series, videos);

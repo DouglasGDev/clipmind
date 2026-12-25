@@ -84,6 +84,11 @@ class Estado:
         return LADOS[min(self.lados[ident], len(LADOS) - 1)]
 
 
+def _sem_espelho(pose: str) -> str:
+    """"Se admira no espelho" num plano de uma pessoa só desenha um segundo personagem."""
+    return re.sub(r"\s*\b(in|at|into) the mirror\b", "", pose)
+
+
 def _quem(estado: Estado, ident: str, imagem: int) -> str:
     return (
         f"the character from image {imagem} ({estado.elenco[ident]}), with exactly the same "
@@ -202,7 +207,8 @@ def respiro(
         return Tomada(
             "reacao", "", [ouvinte],
             f"Reaction shot, medium close-up of {_quem(estado, ouvinte, 1)}, "
-            f"{posturas[ouvinte]}, {onde}, {olhar}, mouth closed. {SOZINHO} {SO_ELES}",
+            f"{_sem_espelho(posturas[ouvinte])}, {onde}, {olhar}, mouth closed. "
+            f"{SOZINHO} {SO_ELES}",
             f"The character ({estado.elenco[ouvinte]}) reacts in silence with the mouth closed, "
             f"blinks, the expression changes. {movimento or o_que}. {PARADO}",
             camera=camera,
@@ -296,9 +302,7 @@ def tomada(
     onde, olhar, borda = estado.lado(orador)
     visiveis = [orador]
     camera = ""
-    pose = str(poses.get(orador) or "").rstrip(". ")
-    if tipo == "ombro":  # "no espelho" na pose desenhava uma segunda coruja no reflexo
-        pose = re.sub(r"\s*\b(in|at|into) the mirror\b", "", pose)
+    pose = _sem_espelho(str(poses.get(orador) or "").rstrip(". "))
     ocupado = f" {pose}," if pose else ""
     if tipo == "ombro":
         ouvinte = outros[0]

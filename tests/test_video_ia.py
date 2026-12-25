@@ -326,6 +326,19 @@ def test_fala_longa_corta_para_a_reacao_de_quem_ouve():
     assert reacao.inicio == pytest.approx(planos[0].segundos)
 
 
+def test_reacao_de_quem_se_olha_no_espelho_nao_desenha_o_reflexo():
+    cena = dict(ROTEIRO["cenas"][0], personagens=["coruja"], visual="an owl in a chair",
+                poses={"coruja": "sitting in the chair, admiring her hairdo in the mirror"},
+                trechos=[(3.0, "")], textos=[""],
+                respiros=[{"tipo": "reacao", "poses": {}, "o_que": "she looks",
+                           "movimento": "she blinks"}])
+
+    [reacao] = _planejar({**ROTEIRO, "cenas": [cena]})
+
+    assert reacao.tipo == "reacao" and "mirror" not in reacao.pedido_quadro
+    assert "admiring her hairdo," in reacao.pedido_quadro
+
+
 def test_narracao_sem_ninguem_em_cena_mostra_o_lugar_vazio():
     cena = dict(ROTEIRO["cenas"][0], personagens=[], visual="an empty chair",
                 trechos=[(3.0, "")], textos=["E acabou."])
