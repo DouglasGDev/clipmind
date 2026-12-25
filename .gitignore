@@ -59,3 +59,8 @@ desktop.ini
 
 # Bancada do agente (sondas, folhas de contato, logs de corrida)
 .tmp/
+# séries do usuário: personagens, arte, roteiros
+series/
+
+# Preferências locais de preview
+.claude/launch.json

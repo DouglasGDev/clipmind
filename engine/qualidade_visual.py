@@ -5,7 +5,7 @@ Controle do visual: as réguas que separam "animação que segura" de "quadro pa
 Três perguntas, cada uma com um número:
 
 - `movimento` — o quadro muda do anterior? Sem isso a cena é foto parada, não
-  animação, e é a régua que pega a porta errada (`imagem` vendida como `video`);
+  vídeo, e é a régua que pega a porta errada (`imagem` vendida como vídeo);
 - `movimento` acima do teto — mudar demais também é defeito. Com a amplitude de
   movimento escalada alto demais o modelo entrega grão colorido sem cena, e a paleta
   *continua* parecida entre quadros: a `deriva` fica baixa e aprovaria o lixo. É por
@@ -23,17 +23,17 @@ quadros bons com âncora mediu 0,501 / 0,524 / 0,435 — o pior caso é o mais p
 entre si, porque quando o modelo desiste dos personagens ele entrega figuras
 genéricas parecidas. O valor sai no relatório como informação, não como veredito.
 
-As amostras vêm do clipe entregue, não dos PNGs intermediários: `gerar_video` apaga a
-pasta de quadros depois de montar, e o que o criador assiste é o MP4. O teto abaixo é
-calibrado na porta do clipe entregue, então as referências comparáveis são os números
-de 4 cortes do MP4, não os dos quadros crus.
+As amostras vêm do MP4. Os três limites foram calibrados em 2026-12-23 no gerador antigo
+(AnimateDiff, um clipe por cena); o piso e a deriva seguem valendo como triagem, e o teto
+de movimento é desligado (`teto=None`) nos planos do vídeo por IA, onde um plano bom já
+mediu 35,5.
 """
 from __future__ import annotations
 
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Sequence
+from typing import Optional, Sequence
 
 from PIL import Image, ImageChops, ImageStat
 
@@ -50,7 +50,7 @@ AMOSTRAS_PADRAO = 4
 # `AMOSTRAS_PADRAO` obriga a remedir os dois lados antes de mexer aqui.
 DERIVA_MAXIMA = 0.25
 # Abaixo de meio nível de cinza por quadro não há movimento visível: é o quadro
-# congelado, que é o defeito que a flag `--visual video` promete não entregar.
+# congelado, que é o defeito que o vídeo gerado promete não entregar.
 MOVIMENTO_PISO = 0.5
 # Acima de quarenta níveis de cinza por amostra a cena não está se mexendo, está
 # trocando de imagem: é a estática que uma amplitude de movimento mal calibrada entrega.
@@ -111,8 +111,8 @@ def amostras(alvo: Path | str, tmp: Path, n: int = AMOSTRAS_PADRAO) -> list[Path
     """
     Os PNGs que representam o clipe: a pasta do modelo, ou `n` cortes do MP4.
 
-    No clipe as amostras caem no centro de cada fatia do tempo — o ciclo ida-e-volta
-    tem metade quieta, e amostrar só o começo diria que não há animação onde há.
+    No clipe as amostras caem no centro de cada fatia do tempo: amostrar só o começo
+    diria que não há movimento onde há.
     """
     alvo = Path(alvo)
     if alvo.is_dir():
@@ -142,6 +142,7 @@ def _movimento(qs: Sequence[Path]) -> list[float]:
 def medir(
     clipes: Sequence[Path | str],
     amostras_por_clipe: int = AMOSTRAS_PADRAO,
+    teto: Optional[float] = MOVIMENTO_TETO,
 ) -> dict:
     """
     Números por clipe + o veredito. Nada estimado: sem FFmpeg ou sem quadro, falha.
@@ -149,8 +150,8 @@ def medir(
     `cenas` traz `movimento` (|Δluma| médio entre quadros vizinhos, 0-255) e `deriva`
     (distância de paleta do primeiro quadro ao pior dos demais). `padrao` é informativo.
     `aprovado` cai para False quando uma cena congela (abaixo de `MOVIMENTO_PISO`),
-    quando ela troca de imagem entre amostras (acima de `MOVIMENTO_TETO`) ou quando a
-    deriva passa de `DERIVA_MAXIMA`.
+    quando ela troca de imagem entre amostras (acima de `teto`; None não confere) ou
+    quando a deriva passa de `DERIVA_MAXIMA`.
     """
     alvos = [Path(c) for c in clipes]
     if not alvos:
@@ -196,24 +197,20 @@ def medir(
         if c["movimento"] < MOVIMENTO_PISO:
             avisos.append(
                 f"{c['nome']}: movimento {c['movimento']}/255 é quadro congelado — "
-                "não é a animação que a flag `--visual video` entrega."
+                "a cena não se mexe."
             )
-        if c["movimento"] > MOVIMENTO_TETO:
+        if teto is not None and c["movimento"] > teto:
             avisos.append(
                 f"{c['nome']}: movimento {c['movimento']}/255 por amostra passou o teto "
-                f"{MOVIMENTO_TETO}. Isso não é animação rápida, é a cena trocando de "
-                "imagem entre amostras — o maior movimento legítimo medido no clipe "
-                "entregue foi 22,10. Baixe a escala de movimento (ESCALA_MOVIMENTO) ou "
-                "refaça a cena; se a intenção era um corte seco, ele pertence à timeline, "
-                "não ao modelo."
+                f"{teto}. Isso não é animação rápida, é a cena trocando de imagem entre "
+                "amostras. Refaça a cena; se a intenção era um corte seco, ele pertence à "
+                "timeline."
             )
         if c["deriva"] > DERIVA_MAXIMA:
             avisos.append(
                 f"{c['nome']}: a paleta derivou {c['deriva']} dentro da cena, acima do teto "
-                f"{DERIVA_MAXIMA}. No run de contra-plano (um sujeito por quadro) a maior "
-                "deriva medida no clipe entregue foi 0,219; com dois sujeitos no mesmo "
-                "quadro foi 0,279 a 0,309. Refaça a cena em contra-plano: UM personagem "
-                "por linha `Visual:`."
+                f"{DERIVA_MAXIMA}. Refaça a cena; em contra-plano (UM personagem por linha "
+                "`Visual:`) o desenho costuma segurar melhor."
             )
     mediana = sorted(c["movimento"] for c in cenas)[len(cenas) // 2]
     return {

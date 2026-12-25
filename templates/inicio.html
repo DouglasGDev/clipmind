@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ClipMind — Seu estúdio de animação</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%23ff5fa2'/><path fill='%23fff' d='M11 9v14l12-7z'/></svg>">
+    <link rel="stylesheet" href="/static/studio.css">
+</head>
+<body>
+    <header class="nav">
+        <a class="marca" href="/"><span data-ic="logo"></span>ClipMind</a>
+        <nav class="nav-links">
+            <a href="/" class="ativo">Início</a>
+            <a href="/series">Séries</a>
+            <a href="/editor">Editor</a>
+            <a href="/ferramentas">Ferramentas</a>
+        </nav>
+        <div class="nav-status" id="nav-status"></div>
+    </header>
+
+    <main class="pagina">
+        <section class="heroi">
+            <div>
+                <span class="sobretitulo"><i data-ic="centelha" data-tam="18px"></i>Estúdio de animação com IA no seu PC</span>
+                <h1>Suas histórias <span class="degrade">ganham vida</span>.</h1>
+                <p>Crie personagens com cara e voz próprias, jogue uma ideia e veja o próximo
+                    episódio nascer: roteiro que lembra o que já aconteceu, vídeo gerado por IA e
+                    legendas. Tudo roda no seu computador.</p>
+                <div class="acoes" id="heroi-acoes"></div>
+                <div class="numeros" id="numeros"></div>
+            </div>
+            <div class="palco" id="palco" aria-hidden="true"></div>
+        </section>
+
+        <section class="secao" id="secao-videos" hidden>
+            <div class="secao-topo"><div><h2>Últimos episódios</h2><p>Passe o mouse para espiar, clique para assistir.</p></div></div>
+            <div class="fileira" id="videos"></div>
+        </section>
+
+        <section class="secao">
+            <div class="secao-topo"><div><h2>Suas séries</h2><p>Cada uma guarda o elenco, as vozes e a história.</p></div></div>
+            <div class="series-grade" id="series"></div>
+        </section>
+
+        <section class="secao">
+            <div class="secao-topo"><div><h2>Como um episódio nasce</h2></div></div>
+            <div class="passos">
+                <article class="cartao passo surge"><span>1</span><i data-ic="elenco"></i><h3>Monte o elenco</h3><p>Envie a sua arte ou gere o personagem. Cada um ganha voz e cor próprias.</p></article>
+                <article class="cartao passo surge"><span>2</span><i data-ic="ideia"></i><h3>Dê uma ideia</h3><p>Uma frase basta. Ela entra na caixa de ideias da série.</p></article>
+                <article class="cartao passo surge"><span>3</span><i data-ic="historia"></i><h3>A história continua</h3><p>O roteiro encaixa a ideia no que já aconteceu e aprofunda os personagens.</p></article>
+                <article class="cartao passo surge"><span>4</span><i data-ic="claquete"></i><h3>Assista</h3><p>Cenas animadas, vozes e legendas, prontas para publicar.</p></article>
+            </div>
+        </section>
+
+        <section class="secao">
+            <div class="secao-topo"><div><h2>Também no ClipMind</h2></div></div>
+            <div class="atalhos">
+                <a class="cartao clicavel atalho" href="/editor"><i data-ic="editor"></i><div><h3>Editor profissional</h3><p>Timeline multipista, legendas, títulos e render.</p></div></a>
+                <a class="cartao clicavel atalho" href="/editor"><i data-ic="raio"></i><div><h3>Vídeo rápido</h3><p>Um roteiro solto vira Short, sem criar série (botão "Criar vídeo").</p></div></a>
+                <a class="cartao clicavel atalho" href="/ferramentas"><i data-ic="tesoura"></i><div><h3>Ferramentas de vídeo</h3><p>Cortar, juntar, comprimir, tirar silêncio e conversar com a IA.</p></div></a>
+            </div>
+        </section>
+    </main>
+
+    <div id="avisos" class="avisos" role="status" aria-live="polite"></div>
+    <script src="/static/icones.js"></script>
+    <script src="/static/studio.js"></script>
+    <script src="/static/inicio.js"></script>
+</body>
+</html>

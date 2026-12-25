@@ -1335,7 +1335,9 @@ def test_gerar_sem_roteiro_manda_a_ideia_para_o_llm(client: TestClient, monkeypa
     assert capturado["roteiro_texto"] == ""
 
 
-@pytest.mark.parametrize("escolha, esperado", [(None, ""), ("video", "video"), ("imagem", "imagem")])
+@pytest.mark.parametrize(
+    "escolha, esperado", [(None, ""), ("ia", "ia"), ("video", "ia"), ("imagem", "imagem")]
+)
 def test_gerar_leva_o_modo_de_visual_da_pagina_para_o_pipeline(
     client: TestClient, monkeypatch, escolha, esperado: str
 ):
@@ -1363,7 +1365,7 @@ def test_gerar_recusa_modo_de_visual_que_nao_existe(client: TestClient):
     """A página não inventa modo: o 400 nomeia os que existem."""
     resposta = client.post("/api/editor/gerar", json={"prompt": "ideia", "visual": "3d"})
     assert resposta.status_code == 400
-    assert "aceita `video` ou `imagem`" in resposta.json()["detail"]
+    assert "aceita `ia` ou `imagem`" in resposta.json()["detail"]
 
 
 def test_gerar_devolve_a_mensagem_do_pipeline_quando_a_etapa_falha(client: TestClient, monkeypatch):

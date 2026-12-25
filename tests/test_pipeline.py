@@ -10,6 +10,7 @@ Três camadas:
   na loopback, que confere URL, header de autenticação e corpo da requisição.
 """
 
+import dataclasses
 import contextvars
 import io
 import json
@@ -742,7 +743,7 @@ def test_montar_visuais_cobre_a_fala_de_cada_cena_sem_refazer_a_conta(tmp_path):
     loja, pid, pasta = _projeto_com_fala(tmp_path, [1.5, 4.91])
     pedidos: list[tuple[str, Path, float]] = []
 
-    def gerador_falso(prompt, destino, segundos, semente=None, ancora=None):
+    def gerador_falso(prompt, destino, segundos, semente=None):
         pedidos.append((prompt, Path(destino), segundos))
         return _mp4_falso(destino, segundos)
 
@@ -776,7 +777,7 @@ def test_montar_visuais_passa_a_mesma_semente_para_todas_as_cenas(tmp_path):
     loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0, 1.0])
     sementes: list[int] = []
 
-    def gerador_falso(prompt, destino, segundos, semente=None, ancora=None):
+    def gerador_falso(prompt, destino, segundos, semente=None):
         sementes.append(semente)
         return _mp4_falso(destino, segundos)
 
@@ -791,7 +792,7 @@ def test_montar_visuais_a_ancora_vai_para_a_gpu_e_a_fala_fica_na_voz(tmp_path):
     roteiro["cenas"][0]["visual"] = "an orange red fox crossing a pine forest at dawn"
     pedidos: list[str] = []
 
-    def gerador_falso(prompt, destino, segundos, semente=None, ancora=None):
+    def gerador_falso(prompt, destino, segundos, semente=None):
         pedidos.append(prompt)
         return _mp4_falso(destino, segundos)
 
@@ -807,7 +808,7 @@ def test_montar_visuais_avisa_quando_falta_a_ancora(tmp_path):
     pl.definir_ouvinte(linhas.append)
     try:
         pl.montar_visuais(
-            loja, pid, pasta, ROTEIRO_VISUAL,
+            loja, pid, pasta, ROTEIRO_VISUAL, modo="imagem",
             gerador=lambda p, d, s, **kw: _mp4_falso(d, s),
         )
     finally:
@@ -817,81 +818,9 @@ def test_montar_visuais_avisa_quando_falta_a_ancora(tmp_path):
     assert "2 de 2" in aviso[0]
 
 
-def test_montar_visuais_avisa_que_o_interpretador_nao_e_o_rocm(tmp_path, monkeypatch):
-    """
-    O `auto` do movimento decide pela pilha, então o mesmo comando anima num interpretador
-    e só respira no outro. Silencioso, isso é a medição errada contada como certa.
-    """
-    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0, 1.0])
-    linhas: list[str] = []
-    monkeypatch.setattr(pl.vi, "em_rocm", lambda: False)
-    pl.definir_ouvinte(linhas.append)
-    try:
-        pl.montar_visuais(
-            loja, pid, pasta, ROTEIRO_VISUAL,
-            gerador=lambda p, d, s, **kw: _mp4_falso(d, s),
-        )
-        avisos_sem_rocm = [l for l in linhas if ".venv-rocm" in l]
-        linhas.clear()
-        monkeypatch.setattr(pl.vi, "em_rocm", lambda: True)
-        loja_b, pid_b, pasta_b = _projeto_com_fala(tmp_path / "b", [1.0, 1.0])
-        pl.montar_visuais(
-            loja_b, pid_b, pasta_b, ROTEIRO_VISUAL,
-            gerador=lambda p, d, s, **kw: _mp4_falso(d, s),
-        )
-    finally:
-        pl.definir_ouvinte(None)
-    assert len(avisos_sem_rocm) == 1, linhas
-    assert [l for l in linhas if ".venv-rocm" in l] == []
-    assert len([l for l in linhas if "sem âncora" in l]) == 1
-
-
-def test_montar_visuais_condiciona_cada_cena_na_cena_1(tmp_path):
-    """
-    A semente repete o ruído, não o rosto: travar o personagem entre cenas é a âncora.
-
-    A âncora é o MP4 que a cena 1 entregou, e não um frame lido na hora: o `gerar_quadros`
-    pega a cauda, que tem movimento. Um quadro só travaria a pose (medido em 2026-12-24) e
-    a cena 2 sairia com 300 quadros de 1920x1080 porque o `quadro_final` de um clipe falso
-    não é o caminho por onde isso anda. E é a cena 1, não a anterior: encadear compõe a
-    deriva (0,346 no terceiro salto contra 0,219 no primeiro).
-    """
-    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0, 1.0, 1.0])
-    roteiro = json.loads(json.dumps(ROTEIRO_VISUAL))
-    roteiro["cenas"].append({"texto_tela": "Terceira", "narracao": "Terceira cena do teste."})
-    anchors: list = []
-    destinos: list = []
-
-    def gerador_falso(prompt, destino, segundos, semente=None, ancora=None):
-        anchors.append(ancora)
-        destinos.append(Path(destino))
-        return _mp4_falso(destino, segundos)
-
-    pl.montar_visuais(loja, pid, pasta, roteiro, gerador=gerador_falso)
-    assert anchors[0] is None, "a cena 1 nasce do texto, não de um quadro inventado"
-    assert anchors[1] == destinos[0], "a cena 2 nasce do clipe que a cena 1 entregou"
-    assert anchors[2] == destinos[0], "a cena 3 nasce da cena 1, não da 2"
-    assert Path(anchors[1]).suffix == ".mp4"
-
-
-def test_montar_visuais_na_porta_de_imagem_nao_condiciona(tmp_path):
-    """O push-in não tem modelo de movimento: `ancora` não existe na porta leve."""
-    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0, 1.0])
-    pedidos: list = []
-
-    def gerador_falso(prompt, destino, segundos, semente=None, ancora=None):
-        pedidos.append(ancora)
-        return _mp4_falso(destino, segundos)
-
-    pl.montar_visuais(
-        loja, pid, pasta, ROTEIRO_VISUAL, modo="imagem", gerador=gerador_falso
-    )
-    assert pedidos == [None, None]
-
-
 def test_montar_visuais_cada_modo_aponta_para_a_sua_porta(tmp_path, monkeypatch):
-    """`video` é a animação do modelo; `imagem` é imagem + push-in. Sem GPU aqui."""
-    assert pl.GERADORES_VISUAL["video"] is pl.vi.gerar_video
+    """`ia` é o vídeo gerado; `imagem` é imagem + push-in. Sem GPU aqui."""
+    assert set(pl.GERADORES_VISUAL) == {"ia", "imagem"}
     loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0])
     roteiro = {"titulo": ROTEIRO_VISUAL["titulo"], "cenas": ROTEIRO_VISUAL["cenas"][:1]}
     chamadas: list[tuple] = []
@@ -919,7 +848,7 @@ def test_montar_visuais_cada_modo_aponta_para_a_sua_porta(tmp_path, monkeypatch)
 
 def test_montar_visuais_modo_inexistente_diz_o_que_existe(tmp_path):
     loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0])
-    with pytest.raises(pl.PipelineError, match="use video ou imagem"):
+    with pytest.raises(pl.PipelineError, match="use ia ou imagem"):
         pl.montar_visuais(loja, pid, pasta, ROTEIRO_VISUAL, modo="3d")
 
 
@@ -927,7 +856,7 @@ def test_montar_visuais_sem_fala_para_a_cena_recusa_antes_da_gpu(tmp_path, monke
     """A fala manda no tempo: sem clipe de cena na timeline não há o que animar."""
     loja, pid, pasta = _projeto_com_fala(tmp_path, [1.5])
     monkeypatch.setattr(
-        pl.vi, "gerar_video",
+        pl, "_visuais_ia",
         lambda *a, **k: pytest.fail("a GPU foi chamada sem fala na timeline"),
     )
     with pytest.raises(pl.PipelineError, match="1 clipes de fala para 2 cenas"):
@@ -939,7 +868,7 @@ def test_montar_visuais_sem_gpu_deixa_a_faixa_de_video_vazia(tmp_path):
     loja, pid, pasta = _projeto_com_fala(tmp_path, [1.5])
 
     def gerador_sem_gpu(prompt, destino, segundos, semente=None, ancora=None):
-        raise VisualError("Não achei a GPU AMD via torch-directml; a animação precisa dela.")
+        raise VisualError("Não achei a GPU AMD via torch-directml; a imagem precisa dela.")
 
     roteiro = {"titulo": ROTEIRO_VISUAL["titulo"], "cenas": ROTEIRO_VISUAL["cenas"][:1]}
     with pytest.raises(VisualError, match="GPU AMD"):
@@ -989,7 +918,7 @@ def test_executar_so_pede_a_visual_quando_o_criador_escolheu(
     )
     assert len(chamadas) == (1 if modo else 0)
     if modo:
-        assert chamadas[0]["modo"] == "video"
+        assert chamadas[0]["modo"] == "ia", "`video` é o nome antigo do vídeo por IA"
 
 
 def _quadros_que_se_mexem(pasta: Path, n: int = 16) -> list[Path]:
@@ -1007,12 +936,20 @@ def _quadros_que_se_mexem(pasta: Path, n: int = 16) -> list[Path]:
     return caminhos
 
 
+def _mp4_dos_quadros(pasta: Path, destino: Path) -> Path:
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-framerate", "8", "-i", str(pasta / "%04d.png"),
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(destino)],
+        check=True,
+    )
+    return destino
+
+
 def test_controlar_visuais_mede_os_clipes_entregues_e_devolve_o_veredito(tmp_path):
     """As réguas correm no MP4 que a GPU montou, na ordem das cenas."""
     for i in (1, 2):
-        pl.vi.montar_clipe_de_quadros(
-            _quadros_que_se_mexem(tmp_path / f"q{i}"), tmp_path / f"visual_{i:02d}.mp4", 2.0
-        )
+        _quadros_que_se_mexem(tmp_path / f"q{i}")
+        _mp4_dos_quadros(tmp_path / f"q{i}", tmp_path / f"visual_{i:02d}.mp4")
     linhas: list[str] = []
     pl.definir_ouvinte(linhas.append)
     try:
@@ -1024,6 +961,23 @@ def test_controlar_visuais_mede_os_clipes_entregues_e_devolve_o_veredito(tmp_pat
     assert all(c["movimento"] > pl.qv.MOVIMENTO_PISO for c in relatorio["cenas"])
     assert len(relatorio["padrao"]["pares"]) == 1
     assert [l for l in linhas if l.startswith("controle visual segurou")]
+
+
+def test_controlar_visuais_no_video_por_ia_mede_o_plano_cru_e_sem_teto(tmp_path, monkeypatch):
+    """O `visual_NN.mp4` da cena tem cortes; o que se mede é cada `bruto_NN.mp4`."""
+    _quadros_que_se_mexem(tmp_path / "q")
+    _mp4_dos_quadros(tmp_path / "q", tmp_path / "bruto_01.mp4")
+    _mp4_dos_quadros(tmp_path / "q", tmp_path / "visual_01.mp4")
+    tetos: list = []
+    medir = pl.qv.medir
+    monkeypatch.setattr(
+        pl.qv, "medir", lambda clipes, teto=0.0: tetos.append(teto) or medir(clipes, teto=teto)
+    )
+
+    relatorio = pl.controlar_visuais(tmp_path, 1, "video")
+
+    assert [c["nome"] for c in relatorio["cenas"]] == ["bruto_01.mp4"]
+    assert tetos == [None]
 
 
 def test_controlar_visuais_avisa_por_nome_de_arquivo_quando_a_cena_congela(tmp_path):
@@ -1419,13 +1373,25 @@ def test_parser_passa_o_tema_do_fundo():
     assert args.tema == "brasa"
 
 
-def test_parser_visual_so_e_escolhido_quando_a_flag_aparece():
-    """Sem a flag o fundo fica na paleta; `--visual` sozinho é a animação."""
+def test_parser_visual_so_e_escolhido_quando_a_flag_aparece(tmp_path, monkeypatch):
+    """Sem a flag o fundo fica na paleta; `--visual` sozinho é o que a máquina tem."""
+    monkeypatch.setenv("CLIPMIND_COMFYUI_DIR", str(tmp_path / "sem-comfy"))
     assert pl._parser().parse_args(["uma ideia"]).visual == ""
-    assert pl._parser().parse_args(["uma ideia", "--visual"]).visual == "video"
+    assert pl._parser().parse_args(["uma ideia", "--visual"]).visual == "imagem"
     assert pl._parser().parse_args(["uma ideia", "--visual", "imagem"]).visual == "imagem"
     with pytest.raises(SystemExit):
         pl._parser().parse_args(["uma ideia", "--visual", "3d"])
+
+    (tmp_path / "comfy").mkdir()
+    (tmp_path / "comfy" / "main.py").write_text("", encoding="utf-8")
+    monkeypatch.setenv("CLIPMIND_COMFYUI_DIR", str(tmp_path / "comfy"))
+    assert pl._parser().parse_args(["uma ideia", "--visual"]).visual == "ia"
+
+
+def test_visual_video_continua_valendo_como_o_video_por_ia():
+    """Comando antigo não quebra: `video` é apelido de `ia`."""
+    assert pl._parser().parse_args(["uma ideia", "--visual", "video"]).visual == "ia"
+    assert pl.normalizar_visual("imagem") == "imagem"
 
 
 def test_main_devolve_1_e_explica_a_falta_de_token(monkeypatch, capsys):
@@ -1773,6 +1739,53 @@ def test_roster_de_cli_le_a_primeira_coluna_da_tabela(monkeypatch):
     )
     monkeypatch.setattr(llm, "_executar", lambda argv, limite: saida)
     assert llm.list_models(prov) == ["qwen/qwen3.8-27b"]
+
+
+def test_roster_de_cli_nao_leva_o_codigo_de_cor_junto_do_id(monkeypatch):
+    """Visto em 2026-12-24: o id saía com `\x1b[2m` grudado e o `lms chat` travava."""
+    prov = _provedor_isolado(
+        monkeypatch, tipo="cli", comando=("lms", "chat"), modelos_cmd=("lms", "ls")
+    )
+    saida = "qwen/qwen3.8-27b\x1b[2m (1 variant)\x1b[22m    27B    17.74 GB\n"
+    monkeypatch.setattr(llm, "_executar", lambda argv, limite: saida)
+    assert llm.list_models(prov) == ["qwen/qwen3.8-27b"]
+
+
+def test_carga_do_modelo_nao_entra_na_resposta_da_cli(monkeypatch):
+    saida = 'Loading qwen 0% ⠋\r\nLoading qwen 50% ⠙\r\n\x1b[K{"ok": 1}\n'
+    monkeypatch.setattr(llm, "_executar", lambda argv, limite: saida)
+    cli = _provedor_isolado(monkeypatch, tipo="cli", comando=("lms", "chat"))
+
+    assert llm._texto_do_cli(cli, "oi", "qwen") == '{"ok": 1}'
+
+
+def test_resposta_desandada_nao_e_reenviada_no_conserto(monkeypatch):
+    """Um texto enorme e inválido estoura a linha de comando se voltar no pedido."""
+    pedidos = []
+
+    def responder(formato, modelo, conversa, temperatura, p):
+        pedidos.append(len(conversa))
+        return "{" + "x" * 20_000 if len(pedidos) == 1 else '{"ok": 1}'
+
+    monkeypatch.setattr(llm, "_resposta_texto", responder)
+    saida = llm._pedir_json({"type": "text"}, "m", [{"role": "user", "content": "oi"}], 0.1, 2, None)
+
+    assert saida == {"ok": 1} and pedidos == [1, 1]
+
+
+def test_lm_studio_por_cli_usa_o_servidor_http_quando_ele_responde(monkeypatch):
+    """Só por HTTP o formato é garantido; sem servidor, segue pela CLI."""
+    cli = _provedor_isolado(monkeypatch, tipo="cli", comando=("lms", "chat"))
+    cli = dataclasses.replace(cli, id="lmstudio-cli", modelo="qwen/qwen3.8-27b")
+    monkeypatch.setattr(llm, "list_models", lambda p: ["qwen/qwen3.8-27b"])
+    escolhido = llm.com_formato_garantido(cli)
+    assert (escolhido.id, escolhido.modelo) == ("lmstudio", "qwen/qwen3.8-27b")
+
+    def fora_do_ar(p):
+        raise llm.LlError("sem servidor")
+
+    monkeypatch.setattr(llm, "list_models", fora_do_ar)
+    assert llm.com_formato_garantido(cli) is cli
 
 
 def test_comando_de_cli_com_tokens_posiciona_modelo_e_prompt(monkeypatch):
@@ -2146,33 +2159,3 @@ def test_executar_acha_uma_cli_cmd_no_path_no_windows(monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
     assert llm._executar(["bob"], 30).strip() == "bob resolveu"
-
-
-def test_montar_visuais_passa_o_movimento_para_o_cano_de_video(tmp_path):
-    """`--movimento svd` chega ao gerador sem trocar o modo da cena."""
-    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.5, 1.5])
-    vistos: list[dict] = []
-
-    def gerador_falso(prompt, destino, segundos, **kw):
-        vistos.append(kw)
-        return _mp4_falso(destino, segundos)
-
-    pl.montar_visuais(
-        loja, pid, pasta, ROTEIRO_VISUAL, "video", "svd", gerador=gerador_falso
-    )
-    assert [v.get("movimento") for v in vistos] == ["svd", "svd"]
-
-
-def test_montar_visuais_nao_empurra_movimento_para_a_porta_imagem(tmp_path):
-    """A porta leve não tem módulo: passar o argumento estouraria a assinatura dela."""
-    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.5, 1.5])
-    vistos: list[dict] = []
-
-    def gerador_falso(prompt, destino, segundos, **kw):
-        vistos.append(kw)
-        return _mp4_falso(destino, segundos)
-
-    pl.montar_visuais(
-        loja, pid, pasta, ROTEIRO_VISUAL, "imagem", "svd", gerador=gerador_falso
-    )
-    assert all("movimento" not in v for v in vistos), vistos

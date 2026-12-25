@@ -166,7 +166,9 @@ export const CaptionLayer = ({item}: Props) => {
             <span
               key={`${indice}-${token.text}`}
               style={{
-                color: ativo ? '#FFFFFF' : estilo.color,
+                // Destaque branco só faz sentido com várias palavras; numa frase inteira
+                // vale a cor do projeto (nas séries, a cor de quem fala).
+                color: ativo && pagina.tokens.length > 1 ? '#FFFFFF' : estilo.color,
                 opacity: ativo ? 1 : 0.72 * entrada,
                 transform: `scale(${(0.94 + 0.06 * entrada).toFixed(3)})`,
                 textShadow: `0 ${contorno}px 0 rgba(0,0,0,0.9), ${contorno}px 0 0 rgba(0,0,0,0.9), -${contorno}px 0 0 rgba(0,0,0,0.9), 0 -${contorno}px 0 rgba(0,0,0,0.9), 0 0 ${Math.round(fonte * 0.4)}px rgba(0,0,0,0.65)`,

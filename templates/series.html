@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ClipMind — Séries</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%23ff5fa2'/><path fill='%23fff' d='M11 9v14l12-7z'/></svg>">
+    <link rel="stylesheet" href="/static/studio.css">
+</head>
+<body>
+    <header class="nav">
+        <a class="marca" href="/"><span data-ic="logo"></span>ClipMind</a>
+        <nav class="nav-links">
+            <a href="/">Início</a>
+            <a href="/series" class="ativo">Séries</a>
+            <a href="/editor">Editor</a>
+            <a href="/ferramentas">Ferramentas</a>
+        </nav>
+        <div class="nav-status" id="nav-status"></div>
+    </header>
+
+    <div class="estudio">
+        <aside class="lateral">
+            <button id="nova-serie" class="botao principal" type="button"><i data-ic="mais"></i>Nova série</button>
+            <div id="lista"></div>
+        </aside>
+        <main id="conteudo" class="conteudo"></main>
+    </div>
+
+    <dialog id="janela"></dialog>
+    <div id="avisos" class="avisos" role="status" aria-live="polite"></div>
+
+    <script src="/static/icones.js"></script>
+    <script src="/static/studio.js"></script>
+    <script src="/static/series.js"></script>
+</body>
+</html>

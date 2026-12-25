@@ -906,3 +906,65 @@ escondia.
 Ver seção 8 de `docs/ROADMAP_PROFESSIONAL_EDITOR.md` (keyframes, transições,
 cor, áudio, transcrição, waveform, reenquadramento, undo em memória, custo de
 cada medição, tempo do modelo local).
+
+## Retirada da animação antiga (2026-12-24)
+
+As duas rotas de `--visual video` saíram de `engine/visual_ia.py`, do pipeline, do editor e
+dos testes, junto com `--movimento`:
+
+- **AnimateDiff (V3 e Lightning)**: pela própria medição registrada acima, o movimento era
+  fervura de textura sobre uma pose só.
+- **Still + SVD-XT**: quase não se mexia, custava ~2 h de placa por short e o still do SD1.5
+  ainda transformou o texugo em pessoas.
+
+O que ficou: `--visual imagem`, as réguas de `engine/qualidade_visual.py` (agora com
+`teto=None` para o vídeo por IA) e `--visual video` como apelido de `ia` (FLUX.2 klein +
+Wan 2.2). O código retirado é recuperável do commit `c8129e7`.
+
+## Decupagem de novela e sincronia labial (2026-12-25)
+
+- `engine/decupagem.py` escolhe o plano de cada fala: geral quando o lugar muda, médio,
+  contra-plongée e por cima do ombro alternados, close na exclamação, reação na fala longa.
+- Planos com rosto grande usam o Wan 2.2 S2V 14B (480×864, 16 fps, 4 passos), que mexe a
+  boca pelo áudio. A boca só acompanha se o quadro inicial estiver de boca fechada; no close
+  o FLUX só fechou com a redação `BOCA_SELADA`. A abertura é discreta, sobretudo no bico.
+- Medido na RX 9060 XT, episódio 1 (26,5 s, 11 planos, 9 com boca): 94,4 min do zero e
+  21,3 min refazendo três closes com o resto vindo do cache.
+- Consertos achados assistindo ao vídeo: o Remotion deixava um frame preto entre clipes
+  encostados (`clipFrames` em `src/timeline/plan.ts`); animar a sala vazia inventava um bicho
+  (agora é o quadro parado com movimento de câmera); a Piper gera um som diferente a cada
+  vez, o que refazia todos os planos com boca (a fala gravada passou a ser reaproveitada).
+- Verificações: 1224 testes pytest, 30 vitest, tsc, skills e MCP.
+
+## Ação em cena e voz da coruja (2026-12-25)
+
+- A decupagem descartava o `Visual:`/`Movimento:` em toda cena com diálogo: os personagens só
+  conversavam. O roteiro ganhou `Ação:` e `Ação <personagem>:`; a cena abre no trabalho (ou num
+  detalhe das mãos) e os planos de fala mantêm a pose.
+- Citar um personagem de novo na frase da ação fazia o FLUX.2 klein desenhar dois dele. Com a
+  pose de todos, o pedido do quadro leva só as poses, uma menção por personagem.
+- Para a ação, o Wan 2.2 5B mexe as mãos e as ferramentas (diferença média entre quadros 14,4);
+  o S2V quase não mexe (2,0). Os planos de trabalho saem sem sincronia labial.
+- Sem `--reserve-vram` o gerador transbordava com o Windows usando 6,8 GB da placa; o motor
+  agora reserva o que já está ocupado ao subir o ComfyUI.
+- Dona Coruja passou para a voz Piper `pt_BR-helena-medium` (MIT, huggingface.co/brunodbarros;
+  a página não informa a origem da gravação de treino). A `pf_dora` soava de Portugal.
+- `Movimento: parado` numa cena usa o quadro de abertura sem animar: o S2V quase não mexe e o
+  5B deformou a mão da coruja no espelho em duas tentativas.
+- Episódio 1 com ação: 26,5 s, 11 planos, −14,0 LUFS, −1,4 dBTP, nenhum frame preto; 39,5 min
+  com os quadros já no cache e ~13 min para refazer dois planos.
+- Verificações: 1229 testes pytest, 30 vitest, tsc, skills e MCP.
+
+## Movimento sem trancos e tempo de vídeo definido (2026-12-25)
+
+- Os planos com boca saem a 16 fps e eram levados a 24 repetindo quadro: 34% dos quadros
+  ficavam parados. Agora o `minterpolate` cria os quadros do meio (0 a 15%, ~6 s por plano).
+- `Duração:` no episódio (tela, roteiro ou `--duracao`): o que passar das falas vira planos
+  sem fala antes de cada uma (`engine/improviso.py`), inventados pelo LLM local e guardados
+  em `improviso.json`; sem LLM, um rodízio da própria cena.
+- A semente dos planos de fala não depende mais dos planos sem fala ao redor, para o cache.
+- Ensaio com o episódio 1 em 2 min: 120,0 s, 23 planos sem fala. Nenhum vídeo de 2 min foi
+  renderizado ainda.
+- Episódio 1 remontado do cache em 2,8 min: quadros quase parados de 20 para 4 em 636, sem
+  frame preto. Verificações: 1247 testes pytest, 30 vitest, tsc, skills e MCP.
+

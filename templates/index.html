@@ -4,20 +4,27 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>ClipMind - Editor de Vídeo com IA</title>
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%23ff5fa2'/><path fill='%23fff' d='M11 9v14l12-7z'/></svg>">
     <link rel="stylesheet" href="/static/style.css">
+    <link rel="stylesheet" href="/static/tema.css">
 </head>
 <body>
     <header class="topbar">
         <div class="brand">
-            <span class="brand-mark">🎬</span>
+            <span class="brand-mark" data-ic="logo"></span>
             <div>
                 <h1>ClipMind</h1>
                 <p>Editor de vídeo com IA local</p>
             </div>
         </div>
+        <nav class="nav-links">
+            <a href="/">Início</a>
+            <a href="/series">Séries</a>
+            <a href="/editor">Editor</a>
+            <a href="/ferramentas" class="ativo">Ferramentas</a>
+        </nav>
+
         <div class="topbar-actions">
-            <a href="/editor" class="btn btn-ghost">Editor profissional</a>
             <button id="agent-status" class="status" type="button">Verificando IA...</button>
             <button id="btn-new-chat" class="btn btn-ghost" type="button">Nova conversa</button>
         </div>
@@ -27,7 +34,7 @@
         <section class="column column-video">
             <div class="card">
                 <div id="upload-area" class="upload-area">
-                    <div class="upload-icon">📹</div>
+                    <div class="upload-icon" data-ic="claquete" data-tam="54px"></div>
                     <p>Arraste um vídeo ou selecione um arquivo</p>
                     <input type="file" id="video-input" accept="video/*" hidden>
                     <button class="btn btn-primary" id="btn-pick-video" type="button">Selecionar vídeo</button>
@@ -94,7 +101,7 @@
             <div class="card tool-form-card" id="tool-form-card" hidden>
                 <div class="card-header">
                     <h2 id="tool-form-title">Ferramenta</h2>
-                    <button class="icon-btn" id="btn-close-form" type="button" aria-label="Fechar">✕</button>
+                    <button class="icon-btn" id="btn-close-form" type="button" aria-label="Fechar"><i data-ic="fechar"></i></button>
                 </div>
                 <form id="tool-form" class="tool-form"></form>
                 <div id="tool-result" class="tool-result" hidden></div>
@@ -121,6 +128,7 @@
 
     <div id="toast" class="toast" hidden></div>
 
+    <script src="/static/icones.js"></script>
     <script src="/static/app.js"></script>
 </body>
 </html>

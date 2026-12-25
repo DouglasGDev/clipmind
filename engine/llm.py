@@ -18,6 +18,8 @@ de URL IPv6 do httpx nesta máquina, por isso o caminho HTTP fala com a stdlib.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import dataclasses
 import json
 import logging
 import os
@@ -27,7 +29,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from engine import ai_provedores
 from engine.ai_provedores import Provedor
@@ -168,13 +170,20 @@ def _executar(argv: list[str], limite: float) -> str:
     try:
         processo = subprocess.run(
             comando,
+            stdin=subprocess.DEVNULL,  # uma CLI que pergunta algo falha, não trava
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=limite,
         )
-    except FileNotFoundError:
+    except FileNotFoundError as e:
+        if getattr(e, "winerror", None) == 206:
+            raise LlError(
+                f"O pedido ficou grande demais para a linha de comando do Windows ({argv[0]}). "
+                "Peça um texto menor ou use um provedor por HTTP "
+                "(`python -m engine.ai_provedores --usar lmstudio`)."
+            ) from None
         raise LlError(
             f"O comando {resolvido!r} sumiu do disco. Reinstale a CLI ou aponte "
             "outro provedor com `python -m engine.ai_provedores --usar <id>`."
@@ -200,9 +209,11 @@ def _roster_do_cli(p: Provedor) -> list[str]:
     if not p.modelos_cmd:
         return []
     saida = _executar(list(p.modelos_cmd), _TIMEOUT_ROSTER)
+    # o `lms ls` colore a saída; sem tirar as cores, o id vai para o `lms chat` com um
+    # código grudado e ele fica parado perguntando qual modelo (medido em 2026-12-24)
     return [
         linha.split()[0]
-        for linha in saida.splitlines()
+        for linha in _ANCSI.sub("", saida).splitlines()
         if "/" in linha and not linha.strip().startswith((">", "│", "|"))
     ]
 
@@ -355,6 +366,8 @@ def _chave_do_provedor(p: Provedor) -> str:
 
 _RUIDO_DE_TERMINAL = (">", "│", "|", "⚙", "●")
 _ANCSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# `lms chat` com o modelo descarregado imprime a carga no stdout: "Loading x 12% ⠋"
+_CARGA = re.compile(r"^\s*Loading\b.*\d{1,3}%")
 
 
 def _prompt_unico(mensagens: list[dict]) -> str:
@@ -411,6 +424,7 @@ def _texto_do_cli(p: Provedor, prompt: str, modelo: str) -> str:
     linhas = [
         linha for linha in saida.splitlines()
         if linha.strip() and not linha.strip().startswith(_RUIDO_DE_TERMINAL)
+        and not _CARGA.match(linha)
     ]
     texto = "\n".join(linhas).strip()
     if not texto:
@@ -434,6 +448,9 @@ def _resposta_texto(
     return _extrair_conteudo(_requisicao("/chat/completions", payload, metodo="POST", p=p))
 
 
+CONSERTO_MAX = 8000  # caracteres de uma resposta quebrada que vale a pena pedir para consertar
+
+
 def _pedir_json(
     formato: dict,
     modelo: str,
@@ -451,6 +468,10 @@ def _pedir_json(
             return json.loads(_so_json(texto))
         except json.JSONDecodeError as e:
             ultimo_erro = f"{e}: {texto[:200]!r}"
+            if len(texto) > CONSERTO_MAX:
+                # resposta desandada: reenviá-la estoura a linha de comando e o contexto
+                conversa = list(mensagens)
+                continue
             conversa.append({"role": "assistant", "content": texto})
             conversa.append({
                 "role": "user",
@@ -460,6 +481,51 @@ def _pedir_json(
                 ),
             })
     raise LlError(f"O modelo não devolveu JSON válido após {tentativas} tentativas. Último: {ultimo_erro}")
+
+
+def com_formato_garantido(p: Optional[Provedor] = None) -> Provedor:
+    """
+    O mesmo LM Studio por HTTP, quando o ativo é o CLI dele e o servidor responde.
+
+    Só por HTTP o `response_format` vale: a estrutura sai certa e o pedido não estoura o
+    limite da linha de comando do Windows. Nada é gravado na configuração.
+    """
+    prov = provedor(p)
+    if prov.id != "lmstudio-cli":
+        return prov
+    irmao = ai_provedores.listar().get("lmstudio")
+    if irmao is None:
+        return prov
+    try:
+        list_models(irmao)
+    except LlError:
+        return prov
+    return dataclasses.replace(irmao, modelo=prov.modelo)
+
+
+@contextlib.contextmanager
+def sem_ocupar_a_placa(p: Optional[Provedor] = None) -> Iterator[None]:
+    """
+    Descarrega no fim o modelo do LM Studio que este pedido carregou.
+
+    Sem isso ele fica 60 min na placa (medido em 2026-12-24: 17,7 GB) e o gerador de vídeo
+    não tem onde trabalhar. Um modelo que o criador já tinha carregado não é tocado.
+    """
+    lms = shutil.which("lms")
+    nosso = False
+    if lms and provedor(p).id.startswith("lmstudio"):
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            estado = subprocess.run(
+                [lms, "ps"], capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=60,
+            )
+            nosso = "No models are currently loaded" in estado.stdout + estado.stderr
+    try:
+        yield
+    finally:
+        if nosso:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                subprocess.run([lms, "unload", "--all"], capture_output=True, timeout=120)
 
 
 def chat_json(

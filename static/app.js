@@ -310,7 +310,7 @@ function renderToolList() {
 
             const icon = document.createElement('span');
             icon.className = 'tool-icon';
-            icon.textContent = tool.icon || '🛠️';
+            icon.innerHTML = icone(ICONE_DA_FERRAMENTA[tool.name] || 'raio', '22px');
             const label = document.createElement('span');
             label.className = 'tool-label';
             label.textContent = tool.label;
@@ -641,7 +641,7 @@ function buildResultCard(item, isFresh) {
     } else if (item.kind === 'audio') {
         const icon = document.createElement('span');
         icon.className = 'media-icon';
-        icon.textContent = '🎵';
+        icon.innerHTML = icone('musica', '34px');
         const audio = document.createElement('audio');
         audio.src = item.url;
         audio.controls = true;
@@ -650,7 +650,7 @@ function buildResultCard(item, isFresh) {
     } else {
         const icon = document.createElement('span');
         icon.className = 'media-icon';
-        icon.textContent = '📄';
+        icon.innerHTML = icone('arquivo', '34px');
         media.appendChild(icon);
     }
 

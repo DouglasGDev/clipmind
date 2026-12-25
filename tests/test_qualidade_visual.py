@@ -1,13 +1,13 @@
 """Gates do controle visual: quadro congelado e paleta que derrete não passam."""
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
 from PIL import Image, ImageDraw
 
 from engine import qualidade_visual as qv
-from engine.visual_ia import montar_clipe_de_quadros
 
 
 def _seq(pasta: Path, n: int = 16, modo: str = "anda") -> Path:
@@ -50,6 +50,13 @@ def test_a_estatica_e_recusada_pelo_teto_mesmo_com_a_paleta_estavel(tmp_path: Pa
     assert "c4" in r["avisos"][0] and "trocando de imagem" in r["avisos"][0]
 
 
+def test_sem_teto_o_movimento_alto_nao_reprova(tmp_path: Path) -> None:
+    """Os planos do vídeo por IA são medidos sem o teto, calibrado em outro gerador."""
+    r = qv.medir([_estatica(tmp_path / "c4")], teto=None)
+    assert r["cenas"][0]["movimento"] > qv.MOVIMENTO_TETO
+    assert r["aprovado"], r["avisos"]
+
+
 def test_o_teto_de_movimento_fica_entre_o_legitimo_e_a_estatica() -> None:
     """
     Os dois lados foram medidos em arquivo, na porta de entrega (4 cortes do MP4): o maior
@@ -69,7 +76,7 @@ def test_a_cena_que_se_mexe_sem_mudar_a_paleta_passa(tmp_path: Path) -> None:
 
 
 def test_quadro_congelado_e_recusado_pelo_nome_da_cena(tmp_path: Path) -> None:
-    """É a régua que pega a porta errada: foto parada vendida como `--visual video`."""
+    """É a régua que pega a porta errada: foto parada vendida como vídeo."""
     r = qv.medir([_seq(tmp_path / "c2", modo="para")])
     assert r["cenas"][0]["movimento"] == 0.0
     assert not r["aprovado"]
@@ -98,14 +105,16 @@ def test_duas_cenas_de_um_mesmo_desenho_sao_um_par_sem_peso_de_veredito(tmp_path
 
 
 def test_o_corte_vem_do_mp4_entregue_e_nao_da_pasta_de_quadros(tmp_path: Path) -> None:
-    clipe = montar_clipe_de_quadros(
-        sorted((p for p in _seq(tmp_path / "quadros").glob("*.png"))), tmp_path / "c.mp4", 2.0
+    quadros, clipe = _seq(tmp_path / "quadros"), tmp_path / "c.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-framerate", "8", "-i", str(quadros / "%04d.png"),
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clipe)],
+        check=True,
     )
     r = qv.medir([clipe])
     assert r["cenas"][0]["amostras"] == qv.AMOSTRAS_PADRAO
     assert r["cenas"][0]["movimento"] > qv.MOVIMENTO_PISO
     assert r["aprovado"], r["avisos"]
-    assert not list(tmp_path.glob("c_ciclo")), "a montagem deixou lixo no projeto"
 
 
 def test_o_teto_fica_entre_as_duas_pontas_medidas_no_clipe_entregue(tmp_path) -> None:

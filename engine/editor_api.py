@@ -660,15 +660,15 @@ async def gerar_video(request: Request):
         raise HTTPException(status_code=400, detail="`segundos` precisa ser um número") from None
     if not 1.0 <= segundos <= 300.0:
         raise HTTPException(status_code=400, detail="`segundos` precisa estar entre 1 e 300")
-    visual = str(body.get("visual") or "")
+    visual = pl.normalizar_visual(str(body.get("visual") or ""))
     if visual and visual not in pl.GERADORES_VISUAL:
         raise HTTPException(
             status_code=400,
             detail=(
                 "`visual` aceita "
                 + " ou ".join(f"`{modo}`" for modo in pl.GERADORES_VISUAL)
-                + " — `video` anima a cena, `imagem` é o push-in — ou vazio, que deixa "
-                "o fundo na paleta de catálogo"
+                + " — `ia` gera o vídeo, `imagem` é o push-in — ou vazio, que deixa o fundo na "
+                "paleta de catálogo"
             ),
         )
 

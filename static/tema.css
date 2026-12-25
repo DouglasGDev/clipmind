@@ -1,0 +1,95 @@
+/* O visual do estúdio sobre o Editor e as Ferramentas: cores, fontes, botões e brilho.
+   Só pintura: o layout de cada página continua o de style.css e editor.css. */
+@font-face { font-family: "Archivo Black"; src: url("/fonts/ArchivoBlack-latin.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Inter"; src: url("/fonts/Inter-latin.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "Inter"; src: url("/fonts/Inter-latin-ext.woff2") format("woff2"); font-weight: 100 900; font-display: swap; unicode-range: U+0100-024F; }
+
+:root {
+    --bg: #090a12;
+    --panel: #11121d;
+    --panel-2: #1a1b2b;
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.18);
+    --text: #f2f1f8;
+    --muted: #a3a2bb;
+    --accent: #7c5cff;
+    --accent-2: #ff5fa2;
+    --ok: #3ddc97;
+    --warn: #ffb547;
+    --fail: #ff7a7a;
+    --radius: 18px;
+    --degrade: linear-gradient(120deg, #7c5cff 0%, #ff5fa2 55%, #ffb547 100%);
+}
+
+body {
+    font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+    background:
+        radial-gradient(700px 480px at 12% -8%, rgba(124, 92, 255, 0.26), transparent 65%),
+        radial-gradient(620px 420px at 92% 6%, rgba(255, 95, 162, 0.17), transparent 65%),
+        radial-gradient(760px 520px at 70% 108%, rgba(255, 181, 71, 0.10), transparent 65%),
+        var(--bg);
+}
+h1, h2, .brand h1, .card-header h2, .side-head h2, .panel-head h2 {
+    font-family: "Archivo Black", "Inter", sans-serif; font-weight: 400; letter-spacing: 0;
+}
+:focus-visible { outline: 2px solid var(--warn); outline-offset: 2px; }
+
+.topbar, .ed-topbar, body.editor-body .ed-topbar {
+    background: rgba(9, 10, 18, 0.72); backdrop-filter: blur(18px); border-bottom: 1px solid var(--border);
+}
+.topbar { max-width: none; padding: 14px 32px; position: sticky; top: 0; z-index: 30; margin-bottom: 14px; }
+.brand-mark { display: grid; filter: none; }
+.logo { border-radius: 10px; filter: drop-shadow(0 0 10px rgba(255, 95, 162, .55)); }
+.logo .a-pisca { transform-box: fill-box; transform-origin: center; animation: piscar 2.4s ease-in-out infinite; }
+@keyframes piscar { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(.55); opacity: .45; } }
+.nav-links { display: flex; gap: 4px; flex: none; }
+.nav-links a { text-decoration: none; padding: 6px 13px; border-radius: 999px; color: var(--muted); font-weight: 500; font-size: 13px; }
+.nav-links a:hover { color: var(--text); background: rgba(255, 255, 255, .065); }
+.nav-links a.ativo { color: var(--text); background: rgba(255, 255, 255, .09); }
+.topbar .brand p, .ed-topbar .brand p { white-space: nowrap; }
+
+.card, .panel {
+    background: rgba(255, 255, 255, 0.035); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.card { transition: border-color .2s, box-shadow .25s; }
+.card:hover { border-color: var(--border-strong); box-shadow: 0 18px 50px rgba(0, 0, 0, .35), 0 0 36px rgba(124, 92, 255, .14); }
+
+.btn, .status { border-radius: 999px; }
+.btn { position: relative; overflow: hidden; font-weight: 600; background: rgba(255, 255, 255, .065); transition: transform .15s, box-shadow .2s, background .2s; }
+.btn:hover:not(:disabled) { transform: translateY(-1px); background: rgba(255, 255, 255, .12); border-color: var(--border-strong); }
+.btn-primary, .btn-primary:hover:not(:disabled) { border: 0; background: var(--degrade); color: #14081f; box-shadow: 0 8px 26px rgba(255, 95, 162, .28); }
+.btn-primary::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none; transform: translateX(-120%);
+    background: linear-gradient(105deg, transparent 35%, rgba(255, 255, 255, .65) 50%, transparent 65%);
+    animation: varrer 4.5s ease-in-out infinite;
+}
+@keyframes varrer { 0%, 65% { transform: translateX(-120%); } 90%, 100% { transform: translateX(120%); } }
+.btn-ghost { background: transparent; }
+
+input:not([type="range"]):not([type="color"]):not([type="file"]):not([type="checkbox"]), select, textarea { border-radius: 12px; }
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(124, 92, 255, .25); }
+input[type="range"] { accent-color: var(--accent-2); }
+select option { background: #171828; }
+
+.tool-btn { border-radius: 14px; transition: transform .2s, box-shadow .25s, border-color .2s; }
+.tool-btn:hover:not(:disabled) { transform: translateY(-3px); box-shadow: 0 10px 26px rgba(124, 92, 255, .3); }
+.tool-icon { display: grid; place-items: center; color: #d9ceff; }
+.upload-area { border-radius: var(--radius); }
+.upload-icon { display: grid; place-items: center; color: var(--accent-2); }
+.play-btn { background: var(--degrade); color: #14081f; border: 0; box-shadow: 0 0 22px rgba(255, 95, 162, .45); }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .12); border-radius: 99px; }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* ícones animados (os desenhos estão em icones.js) */
+.ic { display: inline-block; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; vertical-align: -0.22em; overflow: visible; }
+.ic .cheio { fill: currentColor; stroke: none; }
+.ic .no { fill: #171828; }
+.ic [class*="a-"] { transform-box: fill-box; transform-origin: center; }
+.tool-btn:hover .ic, .upload-area .ic { animation: saltar .9s ease-in-out infinite; }
+@keyframes saltar { 50% { transform: translateY(-3px) scale(1.08); } }
+i[data-ic] { font-style: normal; display: inline-grid; place-items: center; }
+
+@media (max-width: 1500px) { .ed-topbar .brand p { display: none; } }
+@media (max-width: 1180px) { .ed-topbar .brand h1 { display: none; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }

@@ -21,12 +21,11 @@ Etapas (todas reais, sem placeholders):
 4. `aplicar_fundo`   — paleta do catálogo Remotion sob as faixas, estável por prompt.
 5. `montar_timeline` — faixas a1 (narração), t1 (títulos) e s1 (legenda) dentro
                        da zona segura do formato, pelo `engine.editor_project`.
-5b. `montar_visuais` — cena animada de fato na GPU (AnimateDiff pela pilha: V3 onde
-                       há ROCm, Lightning onde é DirectML) na faixa v1, no tempo exato
-                       da fala, cada cena condicionada na cauda do clipe da cena 1;
-                       `--visual imagem` é a porta leve.
-5c. `controlar_visuais` — as duas réguas do `engine.qualidade_visual` nos clipes
-                       entregues, antes de gastar o render: movimento e deriva por cena.
+5b. `montar_visuais` — o visual de cada cena na faixa v1, no tempo exato da fala:
+                       `ia` é vídeo gerado de verdade (FLUX.2 klein + Wan 2.2, em
+                       `engine.video_ia`), `imagem` é quadro fixo com push-in.
+5c. `controlar_visuais` — as réguas do `engine.qualidade_visual` nos clipes gerados,
+                       antes de gastar o render: movimento e deriva por plano.
 6. `renderizar`      — subprocess para o script do núcleo Remotion.
 
 `executar()` amarra as etapas; o CLI expõe as duas portas acima.
@@ -41,6 +40,7 @@ Configuração por variável de ambiente:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import contextvars
 import hashlib
 import json
@@ -53,10 +53,13 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from engine import ai_provedores
+from engine import comfy
 from engine import delivery
 from engine import editor_project as ep
 from engine import llm
 from engine import qualidade_visual as qv
+from engine import traducao
+from engine import video_ia
 from engine import visual_ia as vi
 from engine.editor_project import ProjectError, ProjectStore
 
@@ -199,6 +202,9 @@ def validar_roteiro(dados: Any, segundos: float) -> dict:
         cena: dict = {"texto_tela": tela, "narracao": fala}
         if pedido:
             cena["visual"] = pedido
+        movimento = re.sub(r"\s+", " ", str(bruta.get("movimento") or "")).strip()
+        if movimento:
+            cena["movimento"] = movimento[:VISUAL_MAX]
         cenas.append(cena)
 
     palavras = sum(len(c["narracao"].split()) for c in cenas)
@@ -280,13 +286,14 @@ _MARCADOR_QUEBRA = re.compile(r"\n(?=\s*(?:\d+[.)]|[-*\u2022])\s+)")
 # já usa na boca do criador.
 _VISUAL_LINHA = re.compile(r"^\s*(?:visual|imagem)\s*[:=]\s*(?P<pedido>.*?)\s*$",
                            re.IGNORECASE)
+_MOVIMENTO_LINHA = re.compile(r"^\s*movimento\s*[:=]\s*(?P<pedido>.*?)\s*$", re.IGNORECASE)
 
 
-def _rachar_visual(item: str) -> tuple[str, str]:
-    """Tira a linha `Visual:` do bloco: volta (pedido para a GPU, fala sem ela)."""
+def _rachar_visual(item: str, padrao: re.Pattern = _VISUAL_LINHA) -> tuple[str, str]:
+    """Tira a linha `Visual:` (ou `Movimento:`) do bloco: volta (pedido, fala sem ela)."""
     linhas = item.splitlines()
     for n, linha in enumerate(linhas):
-        achado = _VISUAL_LINHA.match(linha)
+        achado = padrao.match(linha)
         if achado:
             resto = " ".join(linhas[:n] + linhas[n + 1:]).strip()
             return achado.group("pedido"), resto
@@ -304,28 +311,30 @@ def _cartao_da_fala(fala: str) -> str:
     return corte.rstrip(" ,;:-")
 
 
-def _blocos_de_cena(texto: str) -> list[tuple[str, str]]:
+def _blocos_de_cena(texto: str) -> list[tuple[str, str, str]]:
     """
     Parágrafos em branco são cenas; item numerado ou com marcador também.
 
     Texto num bloco único vira uma cena por frase: roteiro colado sem formatação
     costuma chegar como um parágrafo só, e uma cena por frase é o ritmo do Shorts.
-    Volta (pedido para a GPU, fala) por cena; a linha `Visual:` vale para todas as
-    cenas cortadas do mesmo bloco, porque o bloco é que foi escrito com ela.
+    Volta (pedido para a GPU, movimento, fala) por cena; as linhas `Visual:` e
+    `Movimento:` valem para todas as cenas cortadas do mesmo bloco, porque o bloco é que
+    foi escrito com elas.
     """
     blocos = [b.strip() for b in re.split(r"\n\s*\n", texto) if b.strip()]
-    cenas: list[tuple[str, str]] = []
+    cenas: list[tuple[str, str, str]] = []
     for bloco in blocos:
         itens = [i.strip() for i in _MARCADOR_QUEBRA.split(bloco) if i.strip()]
         itens = [_ITEM.sub("", i) for i in itens]
         for item in itens:
-            pedido, fala = _rachar_visual(item)
+            movimento, resto = _rachar_visual(item, _MOVIMENTO_LINHA)
+            pedido, fala = _rachar_visual(resto)
             if len(blocos) == 1 and len(itens) == 1:
                 cenas.extend(
-                    (pedido, f.strip()) for f in _FRASE.split(fala) if f.strip()
+                    (pedido, movimento, f.strip()) for f in _FRASE.split(fala) if f.strip()
                 )
             else:
-                cenas.append((pedido, fala))
+                cenas.append((pedido, movimento, fala))
     return cenas
 
 
@@ -359,18 +368,26 @@ def roteiro_de_texto(texto: str, segundos: float = 40.0) -> dict:
         titulo = primeira.lstrip("#").strip()[:TITULO_MAX]
         linhas = linhas[1:]
     cenas: list[dict] = []
-    for pedido, bloco in _blocos_de_cena("\n".join(linhas).strip()):
+    for pedido, movimento, bloco in _blocos_de_cena("\n".join(linhas).strip()):
         fala = _limpar_texto(bloco)
         cena: dict = {"texto_tela": _cartao_da_fala(fala), "narracao": fala}
         if pedido:
             cena["visual"] = re.sub(r"\s+", " ", pedido).strip()
+        if movimento:
+            cena["movimento"] = movimento
         cenas.append(cena)
+    titulo_escrito = titulo
     if not titulo:
         titulo = cenas[0]["texto_tela"] if cenas else ""
     _progresso(
         f"roteiro do criador: {len(cenas)} cenas cortadas do texto, sem o LLM escrever"
     )
-    return validar_roteiro({"titulo": titulo, "cenas": cenas}, segundos)
+    roteiro = validar_roteiro({"titulo": titulo, "cenas": cenas}, segundos)
+    # O card tirado da própria fala repetia a legenda por cima dela. No roteiro do criador
+    # só o título escrito (`# Título`) vira card, na primeira cena.
+    for i, cena in enumerate(roteiro["cenas"]):
+        cena["card"] = titulo_escrito if i == 0 else ""
+    return roteiro
 
 
 def ler_roteiro(fonte: str) -> str:
@@ -427,7 +444,9 @@ def _voz_carregada(onnx: Path) -> Any:
     return _VOZES[chave]
 
 
-def sintetizar(texto: str, destino: Path, voz: str = VOZ_PADRAO) -> dict:
+def sintetizar(
+    texto: str, destino: Path, voz: str = VOZ_PADRAO, ritmo: float = 1.0
+) -> dict:
     """
     Etapa 2: narração real em WAV + timing por palavra.
 
@@ -439,8 +458,13 @@ def sintetizar(texto: str, destino: Path, voz: str = VOZ_PADRAO) -> dict:
     engine_voz = _voz_carregada(onnx)
     destino.parent.mkdir(parents=True, exist_ok=True)
 
+    opcoes: dict = {"include_alignments": True}
+    if ritmo != 1.0:
+        from piper_tts import SynthesisConfig
+
+        opcoes["syn_config"] = SynthesisConfig(length_scale=1.0 / ritmo)
     with wave.open(str(destino), "wb") as wav:
-        alinhamentos = engine_voz.synthesize_wav(texto, wav, include_alignments=True)
+        alinhamentos = engine_voz.synthesize_wav(texto, wav, **opcoes)
     if not alinhamentos:
         raise PipelineError(f"O Piper devolveu {destino.name} sem alinhamentos.")
 
@@ -593,6 +617,8 @@ def gerar_midias(roteiro: dict, pasta: Path, voz: str = VOZ_PADRAO) -> dict:
             for p in fala["palavras"]
         ]
         cenas.append({"numero": i, "texto_tela": cena["texto_tela"], "wav": str(wav)})
+        if "card" in cena:
+            cenas[-1]["card"] = cena["card"]
         _progresso(f"voz cena {i}/{len(roteiro['cenas'])}: {fala['duracao']:.2f}s")
         t += fala["duracao"]
 
@@ -676,10 +702,13 @@ def montar_timeline(
     with store.edit(project_id, "pipeline: narração, títulos e legenda") as vivo:
         for numero, cena in enumerate(cenas, 1):
             audio = ep.add_clip(vivo, track_id="a1", source=str(Path(cena["wav"]).resolve()))
+            card = cena.get("card", cena["texto_tela"])
+            if not card:
+                continue
             titulo = ep.add_text_clip(
                 vivo,
                 track_id="t1",
-                text=_card_queimado(cena["texto_tela"], numero),
+                text=_card_queimado(card, numero),
                 start=float(audio["start"]),
                 duration=ep.clip_duration(audio),
                 font_size=FONTE_TITULO,
@@ -714,9 +743,7 @@ def semente_do_roteiro(roteiro: dict) -> int:
     """
     Uma semente só para todas as cenas do roteiro.
 
-    O ruído inicial é metade do desenho: com sementes independentes cada cena parte de
-    um barulho diferente e o traço troca. A outra metade é a âncora do quadro anterior
-    (`ancora` em `vi.gerar_quadros`), que o ruído sozinho não segura — medido em 2026-12-24.
+    Com sementes independentes cada cena parte de um ruído diferente e o traço troca.
     Derivar do título pelo sha256 (não o `hash()`, que o CPython sala por processo) repete o
     mesmo roteiro com o mesmo resultado.
     """
@@ -729,8 +756,8 @@ def _pedido_visual(roteiro: dict, cena: dict) -> str:
     """
     A âncora da cena quando existe; a prosa do roteiro quando não.
 
-    O codificador de texto do SD1.5 lê inglês: a narração em português entra como ruído
-    e o desenho perde o padrão de cena a cena — medido em 2026-12-23 com a régua
+    O codificador de texto do SD1.5 (porta `imagem`) lê inglês: a narração em português
+    entra como ruído e o desenho perde o padrão de cena a cena — medido em 2026-12-23 com a régua
     corrigida (`scripts/mede_paleta.py`), distância de paleta média 0,616 entre cenas vizinhas
     contra 0,487 com a âncora escrita em inglês. Por isso o caminho é `visual` e a fala
     é o plano B.
@@ -739,10 +766,63 @@ def _pedido_visual(roteiro: dict, cena: dict) -> str:
     return pedido or f"{roteiro['titulo']}: {cena['narracao']}"
 
 
+def pasta_cache_ia() -> Path:
+    return RAIZ / "state" / "cache_ia"
+
+
+def _visuais_ia(roteiro: dict, duracoes: list[float], pasta: Path, semente: int) -> list[Path]:
+    """
+    Vídeo gerado de verdade (FLUX.2 klein + Wan 2.2), todas as cenas de uma vez: a placa
+    troca de modelo uma vez só. O que estiver em português vai traduzido.
+    """
+    cenas = [
+        {
+            "narracao": cena["narracao"],
+            "visual": _pedido_visual(roteiro, cena),
+            "movimento": cena.get("movimento") or "",
+        }
+        for cena in roteiro["cenas"]
+    ]
+    comfy.subir(_progresso)
+    linhas = [c[campo] for c in cenas for campo in ("visual", "movimento")]
+    traduzidas = iter(traducao.para_ingles(linhas, _progresso))
+    for cena in cenas:
+        cena["visual"], cena["movimento"] = next(traduzidas), next(traduzidas)
+    return video_ia.gerar_filme(
+        {"titulo": roteiro["titulo"], "cenas": cenas}, duracoes, pasta, semente,
+        _progresso, pasta_cache_ia(),
+    )
+
+
+def _visual_ia(
+    prompt: str, destino: Path, segundos: float, semente: Optional[int] = None
+) -> Path:
+    """Uma cena só pelo gerador novo, para quem chama cena a cena."""
+    cena = {"narracao": "", "visual": prompt}
+    pronto = _visuais_ia(
+        {"titulo": "cena", "cenas": [cena]}, [segundos], destino.parent / destino.stem,
+        semente or 0,
+    )[0]
+    pronto.replace(destino)
+    return destino
+
+
 GERADORES_VISUAL: dict[str, Callable[..., Path]] = {
-    "video": vi.gerar_video,
+    "ia": _visual_ia,
     "imagem": _visual_imagem,
 }
+# `video` era o nome da animação antiga; quem ainda pede por ele recebe o vídeo por IA.
+APELIDOS_VISUAL = {"video": "ia"}
+
+
+def normalizar_visual(modo: str) -> str:
+    """O nome do modo que existe hoje para o que o criador pediu."""
+    return APELIDOS_VISUAL.get(modo, modo)
+
+
+def modo_de_visual_padrao() -> str:
+    """O que `--visual` sozinho faz: o gerador novo quando o ComfyUI está instalado."""
+    return "ia" if (comfy.pasta() / "main.py").is_file() else vi.MODOS_VISUAL[0]
 
 
 def montar_visuais(
@@ -750,25 +830,20 @@ def montar_visuais(
     project_id: str,
     pasta: Path,
     roteiro: dict,
-    modo: str = "video",
-    movimento: str = "",
+    modo: str = "ia",
     gerador: Optional[Callable[[str, Path, float], Path]] = None,
 ) -> int:
     """
-    Cena animada na GPU na faixa de vídeo (v1), no tempo exato da fala.
+    O visual de cada cena na faixa de vídeo (v1), no tempo exato da fala.
 
     O tempo de cada clipe vem da fala que já está montada em a1: o visual cobre a
     cena sem somar durações por conta própria — quem arredonda é o motor. A
     geração acontece fora da transação, porque `store.edit` segura o lock da loja
-    inteiro e a GPU leva minutos por cena; `VisualError` sobe com a mensagem do que
-    falta. Uma semente só para o roteiro inteiro, e no modo `video` cada cena depois da
-    primeira nasce da cauda do clipe da CENA 1, não da anterior: a semente repete o ruído
-    inicial, a âncora repete o personagem e o movimento dela é o que deixa o gesto acontecer.
-    Ancorar na anterior foi medido e composto — dois saltos de força 0,75 levaram a paleta do
-    terceiro clipe a 0,346 da cena 1 contra 0,219 de um salto, com o fundo desfeito em mosaico.
-    `movimento` escolhe o caminho dentro do modo `video` (`v3`, `lightning`, `svd`) e vazio deixa
-    o `auto` da pilha: é a flag para pedir o still+SVD sem trocar o modo.
+    inteiro e a GPU leva minutos por cena; `VisualError` e `ComfyError` sobem com a
+    mensagem do que falta. Uma semente só para o roteiro inteiro. No modo `ia` as cenas
+    vão todas de uma vez, para a placa trocar de modelo uma vez só.
     """
+    modo = normalizar_visual(modo)
     if modo not in GERADORES_VISUAL:
         raise PipelineError(
             f"Modo de visual {modo!r} não existe; use {' ou '.join(GERADORES_VISUAL)}."
@@ -788,50 +863,31 @@ def montar_visuais(
     # da transação, que entra só no fim, para escrever as referências.
     sem_ancora = sum(1 for c in roteiro["cenas"] if not str(c.get("visual") or "").strip())
     semente = semente_do_roteiro(roteiro)
-    if sem_ancora:
+    if sem_ancora and modo == "imagem":
         _progresso(
             f"{sem_ancora} de {len(roteiro['cenas'])} cenas sem âncora de visual: vai a "
             "prosa em português, que o modelo lê como ruído, e o padrão entre cenas se "
             "perde. Escreva uma linha `Visual:` no roteiro ou deixe o LLM roteirizar."
         )
-    if modo == "video" and not vi.em_rocm():
-        _progresso(
-            "este interpretador não tem o torch ROCm, então vai o módulo destilado no lugar do "
-            "V3: ~40× mais lento na mesma placa e, nas sondas de 2026-12-24, a cena condicionada "
-            "balançou em vez de varrer. Para animar, rode com `.venv-rocm/Scripts/python.exe`."
-        )
     prontos = []
-    primeira: Optional[Path] = None
-    for i, cena in enumerate(roteiro["cenas"], 1):
+    em_lote = modo == "ia" and gerador is None
+    if em_lote:
+        duracoes = [ep.clip_duration(f) for f in falas[:len(roteiro["cenas"])]]
+        for fala, duracao, clipe in zip(falas, duracoes, _visuais_ia(roteiro, duracoes, pasta, semente)):
+            prontos.append((float(fala["start"]), duracao, Path(clipe).resolve()))
+    for i, cena in enumerate([] if em_lote else roteiro["cenas"], 1):
         fala = falas[i - 1]
         duracao = ep.clip_duration(fala)
-        opcoes: dict = {"semente": semente}
-        if movimento and modo == "video":
-            # A porta leve não tem módulo de movimento: passar `movimento` nela estouraria a
-            # assinatura do gerador, e o pedido do criador seria ignorado em silêncio.
-            opcoes["movimento"] = movimento
-        # A cena 1 nasce do texto e TODAS as outras nascem da cauda dela, não da cena
-        # imediatamente anterior. Encadear compõe o erro: medido no short de 2026-12-24,
-        # cada salto de força 0,75 custou ~0,20 de paleta e o terceiro clipe chegou a
-        # 0,346 da cena 1 com o fundo desfeito em mosaico, enquanto um salto único ficou
-        # em 0,219. A semente compartilhada só repete o ruído inicial, e um frame único
-        # repetido trava a POSE — é a cauda animada que deixa o gesto acontecer.
-        if modo == "video" and primeira is not None:
-            opcoes["ancora"] = primeira
         clipe = Path(gera(
             _pedido_visual(roteiro, cena),
             pasta / f"visual_{i:02d}.mp4",
             duracao,
-            **opcoes,
+            semente=semente,
         )).resolve()
         prontos.append((float(fala["start"]), duracao, clipe))
-        if primeira is None:
-            primeira = clipe
         _progresso(
-            f"cena {i}/{len(roteiro['cenas'])} em {modo} na GPU"
-            + (f" pelo caminho {movimento}" if movimento else "")
-            + (" condicionada na cauda da cena 1" if "ancora" in opcoes else "")
-            + f", clipe de {duracao:.2f}s na faixa de vídeo"
+            f"cena {i}/{len(roteiro['cenas'])} em {modo} na GPU, "
+            f"clipe de {duracao:.2f}s na faixa de vídeo"
         )
     with store.edit(project_id, "pipeline: visuais das cenas") as vivo:
         for inicio, duracao, origem in prontos:
@@ -849,25 +905,25 @@ def montar_visuais(
 # ---------------------------------------------------- 5b. controle do visual
 
 
-def controlar_visuais(pasta: Path, quantidade: int) -> Optional[dict]:
+def controlar_visuais(pasta: Path, quantidade: int, modo: str = "") -> Optional[dict]:
     """
     Mede os clipes que a GPU acabou de entregar e diz se o padrão segurou.
 
     Rodeia o run, não o substitui: o número sai no progresso e no resumo JSON, e o
-    veredito fica registrado no projeto. Uma cena que congela, ou cuja paleta derrete
-    dentro do próprio plano, aparece aqui, com o nome do arquivo, em segundos — não
-    depois de o Short estar no ar. A medição é leitura de quadro (FFmpeg + PIL), não
-    IA: não há decisão escondida, há duas réguas e um teto declarado em
-    `engine/qualidade_visual.py`.
+    veredito fica registrado no projeto. Um plano que congela, ou cuja paleta derrete,
+    aparece aqui, com o nome do arquivo. No modo `ia` medem-se os planos crus
+    (`bruto_NN.mp4`), porque o `visual_NN.mp4` de cada cena já vem com cortes, e o
+    teto de movimento não vale: foi calibrado em outro gerador.
     """
-    clipes = [pasta / f"visual_{i:02d}.mp4" for i in range(1, quantidade + 1)]
-    existentes = [c for c in clipes if c.is_file()]
+    if normalizar_visual(modo) == "ia":
+        existentes, teto = sorted(pasta.glob("bruto_*.mp4")), None
+    else:
+        clipes = [pasta / f"visual_{i:02d}.mp4" for i in range(1, quantidade + 1)]
+        existentes, teto = [c for c in clipes if c.is_file()], qv.MOVIMENTO_TETO
     if not existentes:
-        _progresso(
-            f"controle visual pulado: nenhum dos {len(clipes)} clipes existe em {pasta}"
-        )
+        _progresso(f"controle visual pulado: nenhum clipe para medir em {pasta}")
         return None
-    relatorio = qv.medir(existentes)
+    relatorio = qv.medir(existentes, teto=teto)
     _progresso(qv.resumo(relatorio))
     for aviso in relatorio["avisos"]:
         _progresso(aviso)
@@ -947,25 +1003,28 @@ def executar(
     tema: str = "",
     roteiro_texto: str = "",
     visual: str = "",
-    movimento: str = "",
 ) -> dict:
     """
     Roda o pipeline completo e devolve um resumo do que existe em disco.
 
     Com `roteiro_texto` o vídeo sai do texto do criador sem o LLM escrever nada;
     sem ele, o `prompt` é uma ideia e o LLM escreve o roteiro (comportamento antigo).
-    `visual` é o modo da cena gerada na GPU: `video` anima de fato (AnimateDiff-
-    Lightning), `imagem` é a porta leve com push-in, e vazio deixa o fundo do
-    catálogo como estava. `movimento` escolhe o caminho dentro de `video` (`v3`,
-    `lightning`, `svd`); vazio é o `auto` da pilha.
+    `visual` é o modo da cena gerada na GPU: `ia` gera vídeo de verdade (FLUX.2 klein +
+    Wan 2.2), `imagem` é a porta leve com push-in, e vazio deixa o fundo do catálogo
+    como estava.
     """
+    visual = normalizar_visual(visual)
     loja = store or ProjectStore()
     if roteiro_texto.strip():
         roteiro = roteiro_de_texto(roteiro_texto, segundos)
     else:
-        roteiro = gerar_roteiro(prompt, segundos=segundos, modelo=modelo)
+        # com vídeo por IA a placa é do gerador: o modelo de roteiro sai dela depois
+        cuidado = llm.sem_ocupar_a_placa() if visual == "ia" else contextlib.nullcontext()
+        with cuidado:
+            roteiro = gerar_roteiro(prompt, segundos=segundos, modelo=modelo)
 
-    projeto = loja.create(roteiro["titulo"][:80], 1080, 1920, 30)
+    quadros = video_ia.FPS if visual == "ia" else 30  # o clipe do Wan nasce a 24
+    projeto = loja.create(roteiro["titulo"][:80], 1080, 1920, quadros)
     pid = projeto["id"]
     pasta = loja.project_dir(pid) / "midia"
 
@@ -977,11 +1036,11 @@ def executar(
 
     duracao_total = montar_timeline(loja, pid, midia["cenas"], midia["srt"])
     visuais = (
-        montar_visuais(loja, pid, pasta, roteiro, visual, movimento=movimento)
+        montar_visuais(loja, pid, pasta, roteiro, visual)
         if visual
         else 0
     )
-    controle = controlar_visuais(pasta, visuais) if visuais else None
+    controle = controlar_visuais(pasta, visuais, visual) if visuais else None
     project_json = loja.project_dir(pid) / "project.json"
     alvo = None
     if render:
@@ -1029,31 +1088,18 @@ def _parser(argv: Optional[list[str]] = None) -> argparse.ArgumentParser:
     p.add_argument("--sem-render", action="store_true", help="para no project.json")
     p.add_argument(
         "--visual",
-        choices=list(vi.MODOS_VISUAL),
+        type=normalizar_visual,
+        choices=list(GERADORES_VISUAL),
         nargs="?",
-        const=vi.MODOS_VISUAL[0],
+        const=modo_de_visual_padrao(),
         default="",
         help=(
-            "visual por cena na GPU: `video` anima de fato (AnimateDiff pela pilha: "
-            "V3 sobre ROCm, Lightning sobre DirectML; o valor de --visual sozinho), "
-            "`imagem` é imagem fixa com push-in; no `video`, cada cena depois da primeira "
-            "nasce da cauda da cena 1, que é o que trava o personagem entre cortes sem "
-            "compor a deriva de duas ancoragens; "
-            "sem a flag, o fundo fica na paleta de catálogo. O pedido vai em inglês: "
-            "escreva uma linha `Visual:` por cena no --roteiro, com o personagem "
-            "descrito pelas mesmas palavras em todas, senão a narração segue sozinha "
-            "para o modelo e o padrão entre cenas se perde"
-        ),
-    )
-    p.add_argument(
-        "--movimento",
-        choices=list(vi.MOVIMENTOS),
-        default="",
-        help=(
-            "dentro de --visual video, troca o caminho do movimento: `v3` e `lightning` são o "
-            "AnimateDiff (16 quadros, um sujeito), `svd` é still forte sem condicionamento + "
-            "SVD-XT em 25 quadros de 576×1024, que é o 9:16 exato; vazio deixa o `auto` da "
-            "pilha. `svd` só existe no interpretador ROCm — o DirectML recusa o tensor 5D"
+            "visual por cena na GPU: `ia` gera vídeo de verdade (FLUX.2 klein + Wan 2.2 no "
+            "ComfyUI; é o valor de --visual sozinho quando ele está instalado, e `video` "
+            "vale como o mesmo pedido), `imagem` é imagem fixa com push-in; sem a flag, o "
+            "fundo fica na paleta de catálogo. Escreva uma linha `Visual:` por cena no "
+            "--roteiro, em inglês, com o personagem descrito pelas mesmas palavras em "
+            "todas; no `ia` a linha `Movimento:` diz o que se mexe"
         ),
     )
     p.add_argument("--json", action="store_true", help="imprime só o resumo em JSON")
@@ -1075,9 +1121,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             tema=args.tema,
             roteiro_texto=roteiro_texto,
             visual=args.visual,
-            movimento=args.movimento,
         )
-    except (PipelineError, llm.LlError, ProjectError, ai_provedores.ProvedorError, vi.VisualError) as e:
+    except (
+        PipelineError, llm.LlError, ProjectError, ai_provedores.ProvedorError, vi.VisualError,
+        comfy.ComfyError,
+    ) as e:
         print(f"[pipeline] ERRO: {e}", file=sys.stderr)
         return 1
     print(json.dumps(resumo, ensure_ascii=False, indent=2 if not args.json else None))

@@ -50,12 +50,15 @@ from engine.youtube_editor_tools import (
 )
 from engine.agent import AgentError, agent_status, reset_chat, run_agent_turn
 from engine import editor_api
+from engine import serie_api
 
 
 app = FastAPI(title="ClipMind - Editor de Vídeo com IA")
 app.include_router(editor_api.router)
+app.include_router(serie_api.router)
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/fonts", StaticFiles(directory="public/fonts"), name="fonts")
 templates = Jinja2Templates(directory="templates")
 
 UPLOAD_DIR = Path("./uploads")
@@ -119,6 +122,12 @@ editor_api.configure(send_to_all)
 
 
 @app.get("/", response_class=HTMLResponse)
+async def inicio_page(request: Request):
+    """A porta de entrada: suas séries e os vídeos prontos."""
+    return templates.TemplateResponse(request, "inicio.html")
+
+
+@app.get("/ferramentas", response_class=HTMLResponse)
 async def root(request: Request):
     """Página principal."""
     return templates.TemplateResponse(request, "index.html")

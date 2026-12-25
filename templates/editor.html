@@ -4,14 +4,15 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>ClipMind — Editor profissional</title>
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%23ff5fa2'/><path fill='%23fff' d='M11 9v14l12-7z'/></svg>">
     <link rel="stylesheet" href="/static/style.css">
     <link rel="stylesheet" href="/static/editor.css">
+    <link rel="stylesheet" href="/static/tema.css">
 </head>
 <body class="editor-body">
     <header class="ed-topbar">
         <div class="brand">
-            <span class="brand-mark">🎬</span>
+            <span class="brand-mark" data-ic="logo"></span>
             <div>
                 <h1>ClipMind</h1>
                 <p>Editor profissional</p>
@@ -26,9 +27,15 @@
             <span id="project-meta" class="project-meta"></span>
         </div>
 
+        <nav class="nav-links">
+            <a href="/">Início</a>
+            <a href="/series">Séries</a>
+            <a href="/editor" class="ativo">Editor</a>
+            <a href="/ferramentas">Ferramentas</a>
+        </nav>
+
         <div class="topbar-actions">
             <button id="ai-status" class="status checking" type="button" title="Verificar LM Studio">Verificando IA...</button>
-            <a href="/" class="btn btn-small btn-ghost">Ferramentas</a>
         </div>
     </header>
 
@@ -302,7 +309,7 @@
                 (aqui cada frase vira uma cena). Com o roteiro vazio, a ideia vai para o LLM
                 local escolhido na aba IA. Uma linha <code>Visual:</code> no começo do bloco é o
                 pedido que vai para a GPU naquela cena, em inglês, com um sujeito só; ela não é
-                falada. A saída é Short 1080x1920 a 30 fps, entregue em −14 LUFS.
+                falada. A saída é um Short 1080x1920 (24 fps no vídeo por IA, 30 nos demais), entregue em −14 LUFS.
             </p>
             <label class="ed-field">Roteiro
                 <textarea id="gerar-roteiro" rows="9" spellcheck="false"
@@ -317,7 +324,7 @@
             </label>
             <label class="ed-field">Visual por cena
                 <select id="gerar-visual">
-                    <option value="video">Animação gerada na GPU (AnimateDiff-Lightning)</option>
+                    <option value="ia">Vídeo gerado por IA (FLUX + Wan 2.2, minutos por cena)</option>
                     <option value="imagem">Imagem gerada na GPU + push-in</option>
                     <option value="">Nenhum (fundo na paleta de catálogo)</option>
                 </select>
@@ -387,6 +394,7 @@
         </form>
     </dialog>
 
+    <script src="/static/icones.js"></script>
     <script src="/static/editor.js" defer></script>
 </body>
 </html>

@@ -85,6 +85,17 @@ export interface TimelinePlan {
 const sec = (seconds: number, fps: number): number => Math.round(seconds * fps);
 
 /**
+ * Onde o clipe começa e quantos frames ocupa. A duração sai das duas BORDAS:
+ * arredondar início e duração em separado deixava um frame preto entre clipes
+ * encostados (5,769 s + 4,337 s a 24 fps acabava no frame 242 e o próximo
+ * começava no 243).
+ */
+export const clipFrames = (start: number, duration: number, fps: number) => {
+  const from = sec(start, fps);
+  return {from, durationInFrames: sec(start + duration, fps) - from};
+};
+
+/**
  * Endereço HTTP do arquivo, entregue pelo motor com suporte a Range.
  *
  * O navegador headless não lê `file://` a partir de um `serveUrl` http, então a
@@ -133,7 +144,7 @@ const planClip = (
   mediaBaseUrl: string,
   z: number,
 ): PlanItem | null => {
-  const durationInFrames = sec(clipDuration(clip), fps);
+  const {from, durationInFrames} = clipFrames(clip.start, clipDuration(clip), fps);
   if (durationInFrames <= 0) {
     return null;
   }
@@ -141,7 +152,7 @@ const planClip = (
   const base = {
     clipId: clip.id,
     trackId: track.id,
-    from: sec(clip.start, fps),
+    from,
     durationInFrames,
     fadeInFrames: fades.fadeInFrames,
     fadeOutFrames: fades.fadeOutFrames,
