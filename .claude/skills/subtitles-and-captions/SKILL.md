@@ -36,7 +36,7 @@ Queimar legendas legíveis e sincronizadas tratando o arquivo como verdade: o Cl
 
 ## 6. Regras obrigatórias
 - Nunca alegar sincronia sem conferir cue a cue na prévia; o QC não mede legenda.
-- 16:9: fonte 22–28, `margin_v` 36–56; 9:16: fonte 24–32, `margin_v` 56–80 e folga dos 15–20% inferiores (UI).
+- 16:9: fonte 22–28, `margin_v` 36–56; 9:16: fonte 24–32, `margin_v` 56–80 e folga dos 15–20% inferiores (UI). O teto de `margin_v` é a altura do quadro menos a fonte (1860 px em 1080×1920 com fonte 60): com `position="inferior"`, `margin_v=672` pousa a legenda exatamente na borda da zona segura de base do Shorts — é o que tira a legenda de cima do rosto quando o assunto ocupa o centro.
 - Máximo 2 linhas; ~42 caracteres por linha em 16:9, ~30 em 9:16; leitura ≤ 18 caracteres/s (ideal 12–15 CPS).
 - Cue fora da janela do clipe é cortada: confirme a última cue contra a duração.
 - Ao mudar `speed` ou cortar vídeo, a legenda não acompanha: retimar o arquivo fora e refazer o offset.

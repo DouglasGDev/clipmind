@@ -27,6 +27,7 @@ from fastapi.testclient import TestClient
 
 from engine import editor_api
 from engine import editor_skills
+from engine import pipeline as pl
 from conftest import (
     MEDIA,
     RAIZ,
@@ -1221,3 +1222,182 @@ def test_corpo_invalido_nao_vaza_detalhes_internos(client: TestClient, rota: str
     assert "editor_api" not in resposta.text
     assert "AttributeError" not in resposta.text
     assert "JSONDecodeError" not in resposta.text
+
+
+# --------------------------------------------------------------- criar do zero
+
+
+def _esperar_geracao(client: TestClient, job_id: str, limite: float = 30.0) -> dict:
+    """Espera o job sair de `running`; o pipeline inteiro é trocado por um fake."""
+    deadline = time.monotonic() + limite
+    while time.monotonic() < deadline:
+        resposta = client.get(f"/api/editor/geracoes/{job_id}")
+        assert resposta.status_code == 200
+        job = resposta.json()["job"]
+        if job["status"] != "running":
+            return job
+        time.sleep(0.05)
+    raise AssertionError("a geração não terminou dentro do limite")
+
+
+@pytest.mark.parametrize(
+    "corpo, trecho",
+    [
+        ({}, "roteiro"),
+        ({"roteiro": "   ", "prompt": ""}, "ideia"),
+        ({"prompt": "uma ideia", "formato": "youtube-1080"}, "1080x1920"),
+        ({"prompt": "uma ideia", "segundos": "muito"}, "número"),
+        ({"prompt": "uma ideia", "segundos": 0}, "entre 1 e 300"),
+        ({"prompt": "uma ideia", "surpresa": 1}, "Campos desconhecidos"),
+    ],
+)
+def test_gerar_recusa_o_pedido_impossivel_sem_criar_job(client: TestClient, monkeypatch, corpo: dict, trecho: str):
+    """Pedido ruim para na porta: não sobra job na fila nem render pelo caminho."""
+    monkeypatch.setattr(editor_api, "_GERACOES", {})
+    resposta = client.post("/api/editor/gerar", json=corpo)
+    assert resposta.status_code == 400
+    assert trecho in resposta.json()["detail"]
+    assert client.get("/api/editor/geracoes").json()["jobs"] == []
+
+
+def test_gerar_rodia_o_pipeline_com_o_roteiro_colado_e_mostra_o_progresso(
+    client: TestClient, monkeypatch, eventos: list[dict]
+):
+    """
+    O texto colado chega em `roteiro_texto` (não como prompt) e cada linha que o
+    pipeline imprime vira progresso na página — inclusive dentro da thread do worker.
+    """
+    monkeypatch.setattr(editor_api, "_GERACOES", {})
+    pid = _criar(client, "Gerado pela página")["project"]["id"]
+    capturado: dict = {}
+
+    def fake_executar(**kwargs):
+        capturado.update(kwargs)
+        pl._progresso("roteiro do criador: 2 cenas, sem o LLM escrever")
+        return {
+            "projeto_id": pid,
+            "titulo": "Meu short",
+            "project_json": str(RAIZ / "projects" / pid / "project.json"),
+            "fundo": "aurora",
+            "duracao": 12.5,
+            "cenas": 2,
+            "cues": 5,
+            "legenda": str(RAIZ / "projects" / pid / "midia" / "legenda.srt"),
+            "saida": str(RAIZ / "output" / "Meu-short_shorts.mp4"),
+        }
+
+    monkeypatch.setattr(pl, "executar", fake_executar)
+    resposta = client.post(
+        "/api/editor/gerar", json={"roteiro": "Cena um.\nCena dois.", "segundos": 20}
+    )
+    assert resposta.status_code == 200, resposta.text
+    job = resposta.json()["job"]
+    assert job["status"] == "running"
+    assert job["origem"] == "roteiro"
+
+    pronto = _esperar_geracao(client, job["id"])
+    assert pronto["status"] == "done"
+    assert pronto["projeto_id"] == pid
+    assert pronto["saida"].endswith("Meu-short_shorts.mp4")
+    assert pronto["resumo"]["titulo"] == "Meu short"
+    assert pronto["progresso"] == ["roteiro do criador: 2 cenas, sem o LLM escrever"]
+    assert pronto["erro"] == ""
+
+    assert capturado["roteiro_texto"] == "Cena um.\nCena dois."
+    assert capturado["prompt"] == ""
+    assert capturado["segundos"] == 20.0
+    assert capturado["formato"] == "shorts"
+    assert capturado["voz"] == pl.VOZ_PADRAO
+    assert capturado["render"] is True
+    assert capturado["store"] is editor_api.STORE
+
+    encerrados = [e for e in eventos if e.get("type") == "editor_geracao"]
+    assert [e["status"] for e in encerrados] == ["running", "done"]
+    assert encerrados[-1]["project_id"] == pid
+
+
+def test_gerar_sem_roteiro_manda_a_ideia_para_o_llm(client: TestClient, monkeypatch):
+    monkeypatch.setattr(editor_api, "_GERACOES", {})
+    pid = _criar(client, "Da ideia")["project"]["id"]
+    capturado: dict = {}
+
+    def fake_executar(**kwargs):
+        capturado.update(kwargs)
+        return {"projeto_id": pid, "titulo": "Da ideia", "saida": None, "duracao": 0.0,
+                "cenas": 0, "cues": 0, "fundo": None}
+
+    monkeypatch.setattr(pl, "executar", fake_executar)
+    job = client.post("/api/editor/gerar", json={"prompt": "três motivos para tomar sol"}).json()["job"]
+    assert job["origem"] == "ideia"
+    pronto = _esperar_geracao(client, job["id"])
+    assert pronto["status"] == "done"
+    assert capturado["prompt"] == "três motivos para tomar sol"
+    assert capturado["roteiro_texto"] == ""
+
+
+@pytest.mark.parametrize("escolha, esperado", [(None, ""), ("video", "video"), ("imagem", "imagem")])
+def test_gerar_leva_o_modo_de_visual_da_pagina_para_o_pipeline(
+    client: TestClient, monkeypatch, escolha, esperado: str
+):
+    """O seletor da página chega em `executar` como `visual`; ausente, desliga a etapa."""
+    monkeypatch.setattr(editor_api, "_GERACOES", {})
+    pid = _criar(client, "Com visual")["project"]["id"]
+    capturado: dict = {}
+
+    def fake_executar(**kwargs):
+        capturado.update(kwargs)
+        return {"projeto_id": pid, "titulo": "Com visual", "saida": None, "duracao": 0.0,
+                "cenas": 0, "cues": 0, "fundo": None, "visuais": 0}
+
+    monkeypatch.setattr(pl, "executar", fake_executar)
+    corpo = {"prompt": "uma ideia com imagem"}
+    if escolha is not None:
+        corpo["visual"] = escolha
+    job = client.post("/api/editor/gerar", json=corpo).json()["job"]
+    pronto = _esperar_geracao(client, job["id"])
+    assert pronto["status"] == "done"
+    assert capturado["visual"] == esperado
+
+
+def test_gerar_recusa_modo_de_visual_que_nao_existe(client: TestClient):
+    """A página não inventa modo: o 400 nomeia os que existem."""
+    resposta = client.post("/api/editor/gerar", json={"prompt": "ideia", "visual": "3d"})
+    assert resposta.status_code == 400
+    assert "aceita `video` ou `imagem`" in resposta.json()["detail"]
+
+
+def test_gerar_devolve_a_mensagem_do_pipeline_quando_a_etapa_falha(client: TestClient, monkeypatch):
+    """A mensagem acionável do pipeline é a que a página mostra, sem rastreio."""
+    monkeypatch.setattr(editor_api, "_GERACOES", {})
+
+    def fake_executar(**kwargs):
+        raise pl.PipelineError("Piper não instalado. Rode: pip install piper-tts")
+
+    monkeypatch.setattr(pl, "executar", fake_executar)
+    job = client.post("/api/editor/gerar", json={"prompt": "qualquer ideia"}).json()["job"]
+    pronto = _esperar_geracao(client, job["id"])
+    assert pronto["status"] == "error"
+    assert pronto["erro"] == "Piper não instalado. Rode: pip install piper-tts"
+    assert pronto["projeto_id"] is None
+    assert pronto["resumo"] is None
+    assert "Traceback" not in pronto["erro"]
+
+
+def test_geracoes_sao_listadas_da_mais_recente_para_a_mais_velha(client: TestClient, monkeypatch):
+    monkeypatch.setattr(editor_api, "_GERACOES", {})
+    monkeypatch.setattr(pl, "executar", lambda **kwargs: {
+        "projeto_id": None, "titulo": "x", "saida": None, "duracao": 0.0,
+        "cenas": 0, "cues": 0, "fundo": None,
+    })
+    primeiro = client.post("/api/editor/gerar", json={"prompt": "ideia um"}).json()["job"]["id"]
+    segundo = client.post("/api/editor/gerar", json={"prompt": "ideia dois"}).json()["job"]["id"]
+    assert _esperar_geracao(client, primeiro)["status"] == "done"
+    assert _esperar_geracao(client, segundo)["status"] == "done"
+    jobs = client.get("/api/editor/geracoes").json()["jobs"]
+    assert [job["id"] for job in jobs] == [segundo, primeiro]
+
+
+def test_geracao_desconhecida_e_recurso_ausente(client: TestClient):
+    resposta = client.get("/api/editor/geracoes/g_0000000000")
+    assert resposta.status_code == 404
+    assert "memória do processo" in resposta.json()["detail"]

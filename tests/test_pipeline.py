@@ -10,6 +10,7 @@ Três camadas:
   na loopback, que confere URL, header de autenticação e corpo da requisição.
 """
 
+import contextvars
 import io
 import json
 import os
@@ -19,6 +20,7 @@ import wave
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from conftest import ServidorLLM
 from engine import llm
@@ -27,10 +29,12 @@ from engine.ai_provedores import Provedor
 from engine.editor_project import (
     ProjectError,
     ProjectStore,
+    add_clip,
     clip_duration,
     templates_de_fundo,
     validate_project,
 )
+from engine.visual_ia import VisualError
 
 VOZ_LOCAL = pl.DIR_VOZES / f"{pl.VOZ_PADRAO}.onnx"
 try:
@@ -191,7 +195,8 @@ def test_o_esquema_do_roteiro_nao_autoriza_o_que_o_validador_recusa():
     raiz = pl.ESQUEMA_ROTEIRO
     cena = raiz["properties"]["cenas"]["items"]
     assert set(raiz["properties"]) == {"titulo", "cenas"}
-    assert set(cena["properties"]) == {"texto_tela", "narracao"}
+    assert set(cena["properties"]) == {"texto_tela", "narracao", "visual"}
+    assert "visual" in cena["required"], "sem a âncora o modelo não é obrigado a escrever uma"
     assert 1 <= raiz["properties"]["cenas"]["minItems"]
     assert raiz["properties"]["cenas"]["maxItems"] <= 24
 
@@ -222,6 +227,198 @@ def test_gerar_roteiro_propaga_a_falha_do_servidor(monkeypatch):
     with pytest.raises(llm.LlError) as erro:
         pl.gerar_roteiro("dicas", 30)
     assert "inacessível" in str(erro.value)
+
+
+# ------------------------------------------------- roteiro pronto do criador
+
+
+def test_roteiro_de_texto_corta_paragrafo_em_cenas_sem_o_llm(monkeypatch):
+    """O texto do criador vira cena; ninguém escreve nada por cima dele."""
+    monkeypatch.setattr(llm, "chat_json", lambda **k: pytest.fail("o LLM foi chamado"))
+    texto = (
+        "Você sentou para estudar e saiu duas horas depois.\n"
+        "\n"
+        "Comece com uma tarefa de dois minutos.\n"
+        "\n"
+        "Guarda isto antes da próxima sessão."
+    )
+    roteiro = pl.roteiro_de_texto(texto, segundos=30)
+    assert [c["narracao"] for c in roteiro["cenas"]] == [
+        "Você sentou para estudar e saiu duas horas depois.",
+        "Comece com uma tarefa de dois minutos.",
+        "Guarda isto antes da próxima sessão.",
+    ]
+    assert roteiro["titulo"] == "Você sentou para estudar e saiu duas horas depois."
+
+
+def test_roteiro_de_texto_tira_o_titulo_da_primeira_linha():
+    texto = "# Três motivos para o sol\n\nFala da primeira cena.\n\nFala da segunda."
+    roteiro = pl.roteiro_de_texto(texto, segundos=30)
+    assert roteiro["titulo"] == "Três motivos para o sol"
+    assert [c["narracao"] for c in roteiro["cenas"]] == ["Fala da primeira cena.", "Fala da segunda."]
+
+
+def test_roteiro_de_texto_separa_item_numerado_e_tira_o_marcador():
+    texto = "1. Primeiro motivo.\n2. Segundo motivo.\n3. Terceiro motivo."
+    roteiro = pl.roteiro_de_texto(texto, segundos=30)
+    assert [c["narracao"] for c in roteiro["cenas"]] == [
+        "Primeiro motivo.",
+        "Segundo motivo.",
+        "Terceiro motivo.",
+    ]
+
+
+def test_roteiro_de_texto_em_um_paragrafo_so_vira_frase_por_cena():
+    roteiro = pl.roteiro_de_texto("Um. Dois. Três.", segundos=30)
+    assert [c["narracao"] for c in roteiro["cenas"]] == ["Um.", "Dois.", "Três."]
+
+
+def test_a_linha_visual_vira_o_pedido_da_gpu_e_nao_vai_para_a_fala():
+    """`Visual:` é anotação do criador: o locutor não lê o pedido de imagem."""
+    texto = (
+        "# A raposa\n\n"
+        "Visual: an orange red fox crossing a pine forest at dawn\n"
+        "A raposa atravessa a floresta ainda no escuro.\n\n"
+        "Visual: an orange red fox listening to a bird in the pine forest\n"
+        "Ela para e levanta o focinho."
+    )
+    roteiro = pl.roteiro_de_texto(texto, segundos=30)
+    assert [c["narracao"] for c in roteiro["cenas"]] == [
+        "A raposa atravessa a floresta ainda no escuro.",
+        "Ela para e levanta o focinho.",
+    ]
+    assert [c["visual"] for c in roteiro["cenas"]] == [
+        "an orange red fox crossing a pine forest at dawn",
+        "an orange red fox listening to a bird in the pine forest",
+    ]
+    assert roteiro["cenas"][0]["texto_tela"] == "A raposa atravessa a floresta ainda no escuro."
+
+
+def test_a_linha_visual_de_um_bloco_ancora_as_cenas_cortadas_dele():
+    """Um bloco sem marcador vira uma cena por frase; a âncora do bloco vale para todas."""
+    roteiro = pl.roteiro_de_texto(
+        "Visual: an orange red fox with a white chest\nUm. Dois. Três.", segundos=30
+    )
+    assert [c["visual"] for c in roteiro["cenas"]] == [
+        "an orange red fox with a white chest",
+    ] * 3
+
+
+def test_o_visual_de_mais_e_recusado_com_o_numero_medido():
+    cena = {"texto_tela": "Card", "narracao": "Fala curta.", "visual": "word " * 90}
+    with pytest.raises(pl.PipelineError, match=r"visual com \d+ caracteres"):
+        pl.validar_roteiro({"titulo": "T", "cenas": [cena] * 3}, 30)
+
+
+def test_sem_visual_a_cena_nao_ganha_a_chave():
+    """Roteiro antigo continua válido: a chave só existe quando alguém escreveu uma."""
+    roteiro = pl.validar_roteiro(
+        {"titulo": "T", "cenas": [{"texto_tela": "a", "narracao": "b"}]}, 30
+    )
+    assert "visual" not in roteiro["cenas"][0]
+
+
+def test_roteiro_de_texto_corta_o_card_na_palavra_e_nao_no_meio():
+    fala = "Uma frase longa que passa bem dos sessenta caracteres e continua até estourar o card."
+    card = pl.roteiro_de_texto(fala, segundos=30)["cenas"][0]["texto_tela"]
+    assert len(fala) > pl.CARTAO_MAX, "a frase precisa estourar o card para haver corte"
+    assert len(card) <= pl.CARTAO_MAX
+    assert fala.startswith(card)
+    assert fala[len(card)] == " ", "o card parou no meio de uma palavra"
+
+
+def test_roteiro_de_texto_recusa_o_que_nao_cabe_no_alvo_com_o_numero_medido():
+    texto = "\n\n".join(
+        f"Cena {i} com uma frase longa demais para caber no orçamento de fala pedido."
+        for i in range(20)
+    )
+    with pytest.raises(pl.PipelineError, match="estoura o alvo"):
+        pl.roteiro_de_texto(texto, segundos=10)
+
+
+def test_roteiro_de_texto_recusa_o_texto_vazio():
+    with pytest.raises(pl.PipelineError, match="Não há roteiro"):
+        pl.roteiro_de_texto("   ")
+
+
+def test_roteiro_de_texto_aceita_o_json_do_contrato():
+    roteiro = pl.roteiro_de_texto(json.dumps(ROTEIRO), segundos=30)
+    assert roteiro["titulo"] == ROTEIRO["titulo"]
+    assert len(roteiro["cenas"]) == 3
+
+
+def test_roteiro_de_texto_recusa_o_json_quebrado():
+    with pytest.raises(pl.PipelineError, match="JSON válido"):
+        pl.roteiro_de_texto('{"titulo": "x", "cenas": [', segundos=30)
+
+
+def test_ler_roteiro_le_o_arquivo_em_utf8(tmp_path):
+    arquivo = tmp_path / "roteiro.txt"
+    arquivo.write_text("Três motivos.\n\nOutro motivo.", encoding="utf-8")
+    assert pl.ler_roteiro(str(arquivo)) == "Três motivos.\n\nOutro motivo."
+
+
+def test_ler_roteiro_le_o_stdin_quando_a_fonte_e_um_traco(monkeypatch):
+    monkeypatch.setattr(sys.stdin, "read", lambda: "do terminal")
+    assert pl.ler_roteiro("-") == "do terminal"
+
+
+def test_ler_roteiro_aponta_o_arquivo_que_nao_existe(tmp_path):
+    with pytest.raises(pl.PipelineError, match="Não achei o arquivo"):
+        pl.ler_roteiro(str(tmp_path / "ausente.txt"))
+
+
+def test_executar_com_roteiro_pronto_nao_pede_ao_llm(tmp_path, monkeypatch):
+    monkeypatch.setattr(pl, "gerar_roteiro", lambda *a, **k: pytest.fail("o LLM foi chamado"))
+    monkeypatch.setattr(
+        pl,
+        "gerar_midias",
+        lambda roteiro, pasta, **kwargs: {
+            "cenas": [
+                {"texto_tela": c["texto_tela"], "wav": str(pasta / f"cena{i}.wav")}
+                for i, c in enumerate(roteiro["cenas"], 1)
+            ],
+            "srt": pasta / "legenda.srt",
+            "cues": len(roteiro["cenas"]),
+        },
+    )
+    monkeypatch.setattr(pl, "montar_timeline", lambda *a, **k: 12.0)
+    loja = ProjectStore(root=tmp_path / "projects")
+    texto = "Primeiro motivo.\n\nSegundo motivo."
+
+    resumo = pl.executar("", store=loja, render=False, roteiro_texto=texto)
+
+    assert resumo["titulo"] == "Primeiro motivo."
+    assert resumo["cenas"] == 2
+    assert resumo["fundo"] == pl.tema_do_prompt(texto)
+    doc = json.loads(Path(resumo["project_json"]).read_text(encoding="utf-8"))
+    assert doc["name"] == "Primeiro motivo."
+
+
+def test_parser_aceita_roteiro_de_arquivo_e_prompt_opcional():
+    args = pl._parser().parse_args(["--roteiro", "roteiro.txt"])
+    assert args.roteiro == "roteiro.txt"
+    assert args.prompt == ""
+    args = pl._parser().parse_args(["uma ideia"])
+    assert args.prompt == "uma ideia"
+    assert args.roteiro == ""
+
+
+def test_main_le_o_roteiro_do_arquivo_e_passa_para_o_pipeline(monkeypatch, tmp_path):
+    capturado: dict = {}
+
+    def falso_executar(prompt, **kwargs):
+        capturado.update(kwargs)
+        capturado["prompt"] = prompt
+        return {"ok": True}
+
+    monkeypatch.setattr(pl, "executar", falso_executar)
+    arquivo = tmp_path / "roteiro.txt"
+    arquivo.write_text("Primeiro motivo.", encoding="utf-8")
+
+    assert pl.main(["--roteiro", str(arquivo), "--sem-render", "--json"]) == 0
+    assert capturado["prompt"] == ""
+    assert capturado["roteiro_texto"] == "Primeiro motivo."
 
 
 # ----------------------------------------------------------------- legendas
@@ -421,9 +618,40 @@ def test_montar_timeline_encadeia_voz_titulos_e_legenda(tmp_path):
 
     legenda = faixas["s1"][0]
     assert Path(legenda["source"]).is_file()
-    assert legenda["subtitle"]["position"] == "centro"
+    assert legenda["subtitle"]["position"] == pl.LEGENDA_POSICAO == "inferior"
+    # na borda da zona segura de base: em "centro" a legenda caía em y≈960, em cima do
+    # rosto do personagem que o modelo desenha no meio do quadro
+    assert legenda["subtitle"]["margin_v"] == pl.LEGENDA_MARGIN_V == 672
     assert legenda["subtitle"]["font_size"] == pl.FONTE_LEGENDA
     assert [p for p in validate_project(vivo, check_media=True) if p["severity"] == "error"] == []
+
+
+def test_o_card_queimado_cabe_na_faixa_livre_e_avisa_o_numero_cortado() -> None:
+    """A 88 px, mais de 32 caracteres desce sobre a legenda e cobre o personagem."""
+    linhas: list[str] = []
+    pl.definir_ouvinte(linhas.append)
+    try:
+        queimado = pl._card_queimado("Você sentou para estudar e saiu duas horas depois.", 1)
+        inteiro = pl._card_queimado("Corte às sete", 2)
+    finally:
+        pl.definir_ouvinte(None)
+    assert queimado == "Você sentou para estudar e saiu"
+    assert len(queimado) <= pl.CARTAO_QUEIMADO
+    assert inteiro == "Corte às sete"
+    assert len(linhas) == 1 and "de 50 caracteres" in linhas[0], linhas
+
+
+def test_montar_timeline_queima_o_card_curto_e_guarda_a_fala_inteira(tmp_path):
+    """O roteiro não perde a frase: o corte é só no desenho do título."""
+    loja = ProjectStore(root=tmp_path / "projects")
+    projeto = loja.create("Short de teste", 1080, 1920, 30)
+    pid = projeto["id"]
+    midia = pl.gerar_midias(ROTEIRO, loja.project_dir(pid) / "midia")
+    midia["cenas"][0]["texto_tela"] = "Você sentou para estudar e saiu duas horas depois."
+    pl.montar_timeline(loja, pid, midia["cenas"], midia["srt"])
+    faixas = {t["id"]: t["clips"] for t in loja.get(pid)["tracks"]}
+    assert faixas["t1"][0]["text"]["content"] == "Você sentou para estudar e saiu"
+    assert midia["cenas"][0]["texto_tela"] == "Você sentou para estudar e saiu duas horas depois."
 
 
 @requires_voz
@@ -450,6 +678,382 @@ def test_montar_timeline_propaga_erro_do_motor(tmp_path):
             [{"texto_tela": "x", "wav": str(tmp_path / "nao-existe.wav")}],
             tmp_path / "legenda.srt",
         )
+
+
+# -------------------------------------------------------------------- visuais
+
+
+def _wav_silencioso(destino: Path, segundos: float) -> Path:
+    """Fala muda só para o motor medir duração sem gastar a voz do Piper."""
+    taxa = 22050
+    with wave.open(str(destino), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(taxa)
+        wav.writeframes(b"\x00\x00" * int(taxa * segundos))
+    return destino
+
+
+def _projeto_com_fala(tmp_path, duracoes: list[float]):
+    """Loja com uma fala encadeada em a1 por cena, como `montar_timeline` deixa."""
+    loja = ProjectStore(root=tmp_path / "projects")
+    pid = loja.create("Visual de teste", 1080, 1920, 30)["id"]
+    pasta = tmp_path / "midia"
+    pasta.mkdir(parents=True, exist_ok=True)
+    with loja.edit(pid, "falas") as vivo:
+        for i, segundos in enumerate(duracoes, 1):
+            add_clip(vivo, track_id="a1", source=str(_wav_silencioso(pasta / f"cena{i}.wav", segundos)))
+    return loja, pid, pasta
+
+
+ROTEIRO_VISUAL = {
+    "titulo": "Truques de foco",
+    "cenas": [
+        {"texto_tela": "Você perde 2h por dia", "narracao": "Você sentou para estudar e nada feito?"},
+        {"texto_tela": "Dois minutos", "narracao": "Comece com uma tarefa de dois minutos."},
+    ],
+}
+
+
+def _mp4_falso(destino: Path, segundos: float) -> Path:
+    """Clipe real e curto: o motor recusa mídia que o ffprobe não lê."""
+    png = destino.with_suffix(".png")
+    Image.new("RGB", (64, 96), (34, 68, 102)).save(png)
+    return pl.vi.animar_imagem(png, destino, segundos)
+
+
+def _duracao_real(mp4: Path) -> float:
+    """O que o ffprobe lê no arquivo, não o que a timeline pediu."""
+    medido = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=nw=1:nk=1", str(mp4)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
+    )
+    return float(medido.stdout.strip())
+
+
+def test_montar_visuais_cobre_a_fala_de_cada_cena_sem_refazer_a_conta(tmp_path):
+    """
+    O clipe entra em v1 com o tempo da fala que já está montada em a1: nem soma
+    própria de duração, nem começo fixo. O prompt de cada cena leva o título. A fala
+    de 4,91 s não cabe em quadros inteiros — o contêiner nunca pode ficar mais curto
+    que ela, senão o motor recusa o `out_point`.
+    """
+    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.5, 4.91])
+    pedidos: list[tuple[str, Path, float]] = []
+
+    def gerador_falso(prompt, destino, segundos, semente=None, ancora=None):
+        pedidos.append((prompt, Path(destino), segundos))
+        return _mp4_falso(destino, segundos)
+
+    assert pl.montar_visuais(loja, pid, pasta, ROTEIRO_VISUAL, gerador=gerador_falso) == 2
+    assert [p[0] for p in pedidos] == [
+        "Truques de foco: Você sentou para estudar e nada feito?",
+        "Truques de foco: Comece com uma tarefa de dois minutos.",
+    ]
+
+    faixas = {t["id"]: t["clips"] for t in loja.get(pid)["tracks"]}
+    assert len(faixas["v1"]) == 2
+    for fala, clipe, (_, mp4, segundos) in zip(faixas["a1"], faixas["v1"], pedidos):
+        assert float(clipe["start"]) == pytest.approx(float(fala["start"]))
+        assert _duracao_real(mp4) >= clip_duration(clipe) - 1e-6
+        assert _duracao_real(mp4) - clip_duration(clipe) < 1 / 30
+        assert segundos == pytest.approx(clip_duration(fala))
+        assert Path(clipe["source"]) == mp4.resolve()
+
+
+def test_a_semente_do_roteiro_e_do_titulo_e_nao_muda_entre_processos() -> None:
+    """`hash()` sala por processo; o run precisa repetir a mesma cena no mesmo roteiro."""
+    a = pl.semente_do_roteiro({"titulo": "Corte às sete"})
+    b = pl.semente_do_roteiro({"titulo": " corte ÀS sete "})
+    assert a == b
+    assert isinstance(a, int) and 0 <= a < 2**32
+    assert pl.semente_do_roteiro({"titulo": "Outro título"}) != a
+
+
+def test_montar_visuais_passa_a_mesma_semente_para_todas_as_cenas(tmp_path):
+    """Semente por cena era ruído diferente e o personagem trocava de traço."""
+    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0, 1.0])
+    sementes: list[int] = []
+
+    def gerador_falso(prompt, destino, segundos, semente=None, ancora=None):
+        sementes.append(semente)
+        return _mp4_falso(destino, segundos)
+
+    pl.montar_visuais(loja, pid, pasta, ROTEIRO_VISUAL, gerador=gerador_falso)
+    assert sementes == [pl.semente_do_roteiro(ROTEIRO_VISUAL)] * 2
+
+
+def test_montar_visuais_a_ancora_vai_para_a_gpu_e_a_fala_fica_na_voz(tmp_path):
+    """Com `visual` escrito, a prosa em português não vai para o modelo: vai a âncora."""
+    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0, 1.0])
+    roteiro = json.loads(json.dumps(ROTEIRO_VISUAL))
+    roteiro["cenas"][0]["visual"] = "an orange red fox crossing a pine forest at dawn"
+    pedidos: list[str] = []
+
+    def gerador_falso(prompt, destino, segundos, semente=None, ancora=None):
+        pedidos.append(prompt)
+        return _mp4_falso(destino, segundos)
+
+    pl.montar_visuais(loja, pid, pasta, roteiro, gerador=gerador_falso)
+    assert pedidos[0] == "an orange red fox crossing a pine forest at dawn"
+    assert pedidos[1] == "Truques de foco: Comece com uma tarefa de dois minutos."
+
+
+def test_montar_visuais_avisa_quando_falta_a_ancora(tmp_path):
+    """A cena sem âncora vai em português para um modelo que só lê inglês: tem que avisar."""
+    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0, 1.0])
+    linhas: list[str] = []
+    pl.definir_ouvinte(linhas.append)
+    try:
+        pl.montar_visuais(
+            loja, pid, pasta, ROTEIRO_VISUAL,
+            gerador=lambda p, d, s, **kw: _mp4_falso(d, s),
+        )
+    finally:
+        pl.definir_ouvinte(None)
+    aviso = [l for l in linhas if "sem âncora" in l]
+    assert len(aviso) == 1, linhas
+    assert "2 de 2" in aviso[0]
+
+
+def test_montar_visuais_avisa_que_o_interpretador_nao_e_o_rocm(tmp_path, monkeypatch):
+    """
+    O `auto` do movimento decide pela pilha, então o mesmo comando anima num interpretador
+    e só respira no outro. Silencioso, isso é a medição errada contada como certa.
+    """
+    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0, 1.0])
+    linhas: list[str] = []
+    monkeypatch.setattr(pl.vi, "em_rocm", lambda: False)
+    pl.definir_ouvinte(linhas.append)
+    try:
+        pl.montar_visuais(
+            loja, pid, pasta, ROTEIRO_VISUAL,
+            gerador=lambda p, d, s, **kw: _mp4_falso(d, s),
+        )
+        avisos_sem_rocm = [l for l in linhas if ".venv-rocm" in l]
+        linhas.clear()
+        monkeypatch.setattr(pl.vi, "em_rocm", lambda: True)
+        loja_b, pid_b, pasta_b = _projeto_com_fala(tmp_path / "b", [1.0, 1.0])
+        pl.montar_visuais(
+            loja_b, pid_b, pasta_b, ROTEIRO_VISUAL,
+            gerador=lambda p, d, s, **kw: _mp4_falso(d, s),
+        )
+    finally:
+        pl.definir_ouvinte(None)
+    assert len(avisos_sem_rocm) == 1, linhas
+    assert [l for l in linhas if ".venv-rocm" in l] == []
+    assert len([l for l in linhas if "sem âncora" in l]) == 1
+
+
+def test_montar_visuais_condiciona_cada_cena_na_cena_1(tmp_path):
+    """
+    A semente repete o ruído, não o rosto: travar o personagem entre cenas é a âncora.
+
+    A âncora é o MP4 que a cena 1 entregou, e não um frame lido na hora: o `gerar_quadros`
+    pega a cauda, que tem movimento. Um quadro só travaria a pose (medido em 2026-12-24) e
+    a cena 2 sairia com 300 quadros de 1920x1080 porque o `quadro_final` de um clipe falso
+    não é o caminho por onde isso anda. E é a cena 1, não a anterior: encadear compõe a
+    deriva (0,346 no terceiro salto contra 0,219 no primeiro).
+    """
+    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0, 1.0, 1.0])
+    roteiro = json.loads(json.dumps(ROTEIRO_VISUAL))
+    roteiro["cenas"].append({"texto_tela": "Terceira", "narracao": "Terceira cena do teste."})
+    anchors: list = []
+    destinos: list = []
+
+    def gerador_falso(prompt, destino, segundos, semente=None, ancora=None):
+        anchors.append(ancora)
+        destinos.append(Path(destino))
+        return _mp4_falso(destino, segundos)
+
+    pl.montar_visuais(loja, pid, pasta, roteiro, gerador=gerador_falso)
+    assert anchors[0] is None, "a cena 1 nasce do texto, não de um quadro inventado"
+    assert anchors[1] == destinos[0], "a cena 2 nasce do clipe que a cena 1 entregou"
+    assert anchors[2] == destinos[0], "a cena 3 nasce da cena 1, não da 2"
+    assert Path(anchors[1]).suffix == ".mp4"
+
+
+def test_montar_visuais_na_porta_de_imagem_nao_condiciona(tmp_path):
+    """O push-in não tem modelo de movimento: `ancora` não existe na porta leve."""
+    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0, 1.0])
+    pedidos: list = []
+
+    def gerador_falso(prompt, destino, segundos, semente=None, ancora=None):
+        pedidos.append(ancora)
+        return _mp4_falso(destino, segundos)
+
+    pl.montar_visuais(
+        loja, pid, pasta, ROTEIRO_VISUAL, modo="imagem", gerador=gerador_falso
+    )
+    assert pedidos == [None, None]
+
+
+def test_montar_visuais_cada_modo_aponta_para_a_sua_porta(tmp_path, monkeypatch):
+    """`video` é a animação do modelo; `imagem` é imagem + push-in. Sem GPU aqui."""
+    assert pl.GERADORES_VISUAL["video"] is pl.vi.gerar_video
+    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0])
+    roteiro = {"titulo": ROTEIRO_VISUAL["titulo"], "cenas": ROTEIRO_VISUAL["cenas"][:1]}
+    chamadas: list[tuple] = []
+    push_in_real = pl.vi.animar_imagem
+
+    def gerar_imagem_falso(prompt, destino, **kwargs):
+        chamadas.append(("imagem", Path(destino)))
+        Image.new("RGB", (64, 96), (34, 68, 102)).save(destino)
+        return Path(destino)
+
+    def animar_falso(png, destino, segundos, **kwargs):
+        chamadas.append(("push-in", Path(png), Path(destino), segundos))
+        return push_in_real(png, destino, segundos)
+
+    monkeypatch.setattr(pl.vi, "gerar_imagem", gerar_imagem_falso)
+    monkeypatch.setattr(pl.vi, "animar_imagem", animar_falso)
+
+    assert pl.montar_visuais(loja, pid, pasta, roteiro, modo="imagem") == 1
+
+    assert [c[0] for c in chamadas] == ["imagem", "push-in"]
+    assert chamadas[0][1] == pasta / "visual_01.png"
+    assert chamadas[1][2] == pasta / "visual_01.mp4"
+    assert chamadas[1][3] == pytest.approx(1.0)
+
+
+def test_montar_visuais_modo_inexistente_diz_o_que_existe(tmp_path):
+    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.0])
+    with pytest.raises(pl.PipelineError, match="use video ou imagem"):
+        pl.montar_visuais(loja, pid, pasta, ROTEIRO_VISUAL, modo="3d")
+
+
+def test_montar_visuais_sem_fala_para_a_cena_recusa_antes_da_gpu(tmp_path, monkeypatch):
+    """A fala manda no tempo: sem clipe de cena na timeline não há o que animar."""
+    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.5])
+    monkeypatch.setattr(
+        pl.vi, "gerar_video",
+        lambda *a, **k: pytest.fail("a GPU foi chamada sem fala na timeline"),
+    )
+    with pytest.raises(pl.PipelineError, match="1 clipes de fala para 2 cenas"):
+        pl.montar_visuais(loja, pid, pasta, ROTEIRO_VISUAL)
+
+
+def test_montar_visuais_sem_gpu_deixa_a_faixa_de_video_vazia(tmp_path):
+    """Sem GPU o erro sobe com a mensagem do que falta e nada fica na timeline."""
+    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.5])
+
+    def gerador_sem_gpu(prompt, destino, segundos, semente=None, ancora=None):
+        raise VisualError("Não achei a GPU AMD via torch-directml; a animação precisa dela.")
+
+    roteiro = {"titulo": ROTEIRO_VISUAL["titulo"], "cenas": ROTEIRO_VISUAL["cenas"][:1]}
+    with pytest.raises(VisualError, match="GPU AMD"):
+        pl.montar_visuais(loja, pid, pasta, roteiro, gerador=gerador_sem_gpu)
+
+    faixas = {t["id"]: t["clips"] for t in loja.get(pid)["tracks"]}
+    assert faixas["v1"] == []
+    assert len(faixas["a1"]) == 1
+
+
+@pytest.mark.parametrize("modo, esperado", [("", 0), ("video", 2)])
+def test_executar_so_pede_a_visual_quando_o_criador_escolheu(
+    monkeypatch, tmp_path, modo: str, esperado: int
+):
+    """`visual` vazio não toca a GPU; escolhido, o resumo traz a contagem."""
+    monkeypatch.setattr(pl, "gerar_roteiro", lambda *a, **k: pytest.fail("o LLM foi chamado"))
+    monkeypatch.setattr(
+        pl,
+        "gerar_midias",
+        lambda roteiro, pasta, **kwargs: {
+            "cenas": [
+                {"texto_tela": c["texto_tela"], "wav": str(pasta / f"cena{i}.wav")}
+                for i, c in enumerate(roteiro["cenas"], 1)
+            ],
+            "srt": pasta / "legenda.srt",
+            "cues": len(roteiro["cenas"]),
+        },
+    )
+    monkeypatch.setattr(pl, "montar_timeline", lambda *a, **k: 12.0)
+    chamadas: list[dict] = []
+
+    def falso_visuais(store, project_id, pasta, roteiro, escolhe="", **kwargs):
+        chamadas.append({"roteiro": roteiro, "modo": escolhe})
+        return len(roteiro["cenas"])
+
+    monkeypatch.setattr(pl, "montar_visuais", falso_visuais)
+    loja = ProjectStore(root=tmp_path / "projects")
+
+    resumo = pl.executar(
+        "", store=loja, render=False, visual=modo,
+        roteiro_texto="Primeiro motivo.\n\nSegundo motivo.",
+    )
+
+    assert resumo["visuais"] == esperado
+    assert resumo["controle_visual"] is None, (
+        "o visual foi falso e não deixou clipe em disco: medir é pulado, não inventado"
+    )
+    assert len(chamadas) == (1 if modo else 0)
+    if modo:
+        assert chamadas[0]["modo"] == "video"
+
+
+def _quadros_que_se_mexem(pasta: Path, n: int = 16) -> list[Path]:
+    """A barra anda um passo por quadro: movimento real com a paleta do desenho fixa."""
+    from PIL import ImageDraw
+
+    pasta.mkdir(parents=True, exist_ok=True)
+    caminhos = []
+    for i in range(1, n + 1):
+        quadro = Image.new("RGB", (160, 224), (24, 48, 96))
+        ImageDraw.Draw(quadro).rectangle([0, i * 12, 160, i * 12 + 18], fill=(226, 120, 40))
+        png = pasta / f"{i:04d}.png"
+        quadro.save(png)
+        caminhos.append(png)
+    return caminhos
+
+
+def test_controlar_visuais_mede_os_clipes_entregues_e_devolve_o_veredito(tmp_path):
+    """As réguas correm no MP4 que a GPU montou, na ordem das cenas."""
+    for i in (1, 2):
+        pl.vi.montar_clipe_de_quadros(
+            _quadros_que_se_mexem(tmp_path / f"q{i}"), tmp_path / f"visual_{i:02d}.mp4", 2.0
+        )
+    linhas: list[str] = []
+    pl.definir_ouvinte(linhas.append)
+    try:
+        relatorio = pl.controlar_visuais(tmp_path, 2)
+    finally:
+        pl.definir_ouvinte(None)
+    assert [c["nome"] for c in relatorio["cenas"]] == ["visual_01.mp4", "visual_02.mp4"]
+    assert relatorio["aprovado"], relatorio["avisos"]
+    assert all(c["movimento"] > pl.qv.MOVIMENTO_PISO for c in relatorio["cenas"])
+    assert len(relatorio["padrao"]["pares"]) == 1
+    assert [l for l in linhas if l.startswith("controle visual segurou")]
+
+
+def test_controlar_visuais_avisa_por_nome_de_arquivo_quando_a_cena_congela(tmp_path):
+    """O aviso diz qual arquivo refazer — num run de minutos, adivinhar custa caro."""
+    png = tmp_path / "parado.png"
+    Image.new("RGB", (160, 224), (24, 48, 96)).save(png)
+    pl.vi.animar_imagem(png, tmp_path / "visual_01.mp4", 2.0)
+    linhas: list[str] = []
+    pl.definir_ouvinte(linhas.append)
+    try:
+        relatorio = pl.controlar_visuais(tmp_path, 1)
+    finally:
+        pl.definir_ouvinte(None)
+    assert not relatorio["aprovado"]
+    assert "visual_01.mp4" in relatorio["avisos"][0]
+    assert any("quadro congelado" in l for l in linhas), linhas
+
+
+def test_controlar_visuais_pula_sem_clipe_em_disco_e_nao_inventa_numero(tmp_path):
+    assert pl.controlar_visuais(tmp_path, 3) is None
+
+
+def test_a_regra_do_contra_plano_esta_no_prompt_do_roteirista():
+    """
+    Um sujeito por quadro foi medido, não é palpite: a regra tem que sobreviver à
+    próxima edição do prompt, senão o LLM volta a meter os dois na mesma cena.
+    """
+    assert "UM personagem só" in pl.SISTEMA_ROTEIRO
+    assert "contra-plano" in pl.SISTEMA_ROTEIRO
+    assert "looking just past the left edge of the frame" in pl.SISTEMA_ROTEIRO
 
 
 # ------------------------------------------------------------- fundo do short
@@ -815,6 +1419,15 @@ def test_parser_passa_o_tema_do_fundo():
     assert args.tema == "brasa"
 
 
+def test_parser_visual_so_e_escolhido_quando_a_flag_aparece():
+    """Sem a flag o fundo fica na paleta; `--visual` sozinho é a animação."""
+    assert pl._parser().parse_args(["uma ideia"]).visual == ""
+    assert pl._parser().parse_args(["uma ideia", "--visual"]).visual == "video"
+    assert pl._parser().parse_args(["uma ideia", "--visual", "imagem"]).visual == "imagem"
+    with pytest.raises(SystemExit):
+        pl._parser().parse_args(["uma ideia", "--visual", "3d"])
+
+
 def test_main_devolve_1_e_explica_a_falta_de_token(monkeypatch, capsys):
     def recusar(**kwargs):
         raise llm.LlError("O servidor LLM exigiu autenticação")
@@ -844,6 +1457,49 @@ def test_main_imprime_titulo_fora_do_codepage_do_console(monkeypatch):
     assert pl.main(["uma ideia"]) == 0
     console.flush()
     assert "🎬" in bytes_.getvalue().decode("utf-8")
+
+
+# ------------------------------------------------- progresso para outra superfície
+
+
+def test_definir_ouvinte_entrega_a_linha_sem_tirar_do_console(capsys):
+    """
+    A página do editor lê o progresso pelo ouvinte; o console continua recebendo.
+
+    Quem roda o pipeline pelo HTTP não tem terminal para ler o `print`.
+    """
+    linhas: list[str] = []
+    pl.definir_ouvinte(linhas.append)
+    try:
+        pl._progresso("etapa medida")
+    finally:
+        pl.definir_ouvinte(None)
+    pl._progresso("depois do job")
+    assert linhas == ["etapa medida"]
+    saida = capsys.readouterr().out
+    assert "[pipeline] etapa medida" in saida
+    assert "[pipeline] depois do job" in saida
+
+
+def test_ouvinte_de_progresso_e_por_contexto_e_nao_global():
+    """
+    Dois jobs simultâneos não podem dividir o ouvinte um do outro.
+
+    O contexto separado reproduz a thread do `asyncio.to_thread`: se o ouvinte
+    fosse uma variável de módulo, o progresso de um job vazaria para o outro.
+    """
+    a: list[str] = []
+    b: list[str] = []
+    pl.definir_ouvinte(a.append)
+
+    def job_b():
+        pl.definir_ouvinte(b.append)
+        pl._progresso("de b")
+
+    contextvars.copy_context().run(job_b)
+    pl._progresso("de a")
+    assert a == ["de a"]
+    assert b == ["de b"]
 
 
 # ------------------------------------------------- cliente LLM (HTTP real)
@@ -1490,3 +2146,33 @@ def test_executar_acha_uma_cli_cmd_no_path_no_windows(monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
     assert llm._executar(["bob"], 30).strip() == "bob resolveu"
+
+
+def test_montar_visuais_passa_o_movimento_para_o_cano_de_video(tmp_path):
+    """`--movimento svd` chega ao gerador sem trocar o modo da cena."""
+    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.5, 1.5])
+    vistos: list[dict] = []
+
+    def gerador_falso(prompt, destino, segundos, **kw):
+        vistos.append(kw)
+        return _mp4_falso(destino, segundos)
+
+    pl.montar_visuais(
+        loja, pid, pasta, ROTEIRO_VISUAL, "video", "svd", gerador=gerador_falso
+    )
+    assert [v.get("movimento") for v in vistos] == ["svd", "svd"]
+
+
+def test_montar_visuais_nao_empurra_movimento_para_a_porta_imagem(tmp_path):
+    """A porta leve não tem módulo: passar o argumento estouraria a assinatura dela."""
+    loja, pid, pasta = _projeto_com_fala(tmp_path, [1.5, 1.5])
+    vistos: list[dict] = []
+
+    def gerador_falso(prompt, destino, segundos, **kw):
+        vistos.append(kw)
+        return _mp4_falso(destino, segundos)
+
+    pl.montar_visuais(
+        loja, pid, pasta, ROTEIRO_VISUAL, "imagem", "svd", gerador=gerador_falso
+    )
+    assert all("movimento" not in v for v in vistos), vistos

@@ -38,6 +38,12 @@ etapas encadeadas: roteiro pelo LLM local → narração Piper (um WAV por cena)
 `legenda.srt` com o timing real das palavras → paleta de fundo → timeline
 a1/t1/s1 dentro da zona segura → render Remotion → loudness de entrega.
 
+A etapa 1 tem duas portas. Com `--roteiro arquivo.txt` (`-` lê do stdin) o
+roteiro é o seu: o texto é cortado em cenas de forma determinística e o LLM não
+escreve nada. Sem `--roteiro`, a ideia vai para o LLM local. Na página `/editor`
+o botão **Criar vídeo** percorre as duas portas, com o progresso do pipeline
+aparecendo linha por linha e o MP4 medido no cartão de resultado.
+
 **Adaptar material existente.** Importe um vídeo, corte pela régua de
 silêncio/cenas/peaks medida pelo FFmpeg, ajuste cor, velocidade e volume, queime
 legenda e exporte. Nada sobrescreve o arquivo original: a timeline guarda
@@ -100,7 +106,7 @@ python -m engine.pipeline "por que você esquece o que lê" --segundos 40
 ```
 
 Saída medida de um run: o resumo em JSON traz `projeto_id`, `project_json`,
-`fundo`, `duracao`, `cenas`, `cues`, `legenda` e `saida`. O MP4 vai para
+`fundo`, `duracao`, `cenas`, `cues`, `visuais`, `legenda` e `saida`. O MP4 vai para
 `output/<titulo>_<formato>.mp4`, com o título eslavado em ASCII — acento vira
 `-`, e o mesmo título sobrescreve o run anterior.
 
@@ -108,13 +114,79 @@ Opções reais (`python -m engine.pipeline --help`):
 
 | Flag | Efeito |
 | --- | --- |
+| `--roteiro ARQ` | roteiro pronto do criador; `-` lê do stdin e a etapa 1 não usa o LLM |
 | `--segundos N` | alvo de duração falada; o teto de palavras vai no pedido e o roteiro acima de 1,5× do alvo é recusado antes do TTS |
 | `--modelo ID` | modelo no servidor; vazio = escolha automática |
 | `--voz NOME` | voz Piper (padrão `pt_BR-faber-medium`) |
 | `--formato ID` | `shorts`, `youtube-1080`, `youtube-1440`, `youtube-4k` |
 | `--tema NOME` | paleta de fundo; vazio = escolha estável pelo prompt, `none` = preto |
+| `--visual [video,imagem]` | animação por cena na GPU AMD (`video`) ou imagem + push-in (`imagem`); sozinha, a flag vale `video` |
+| `--movimento [auto,lightning,v3,svd]` | módulo de animação por cena; vazio = `auto`, que escolhe pela pilha do processo e nunca cai no `svd` |
 | `--sem-render` | para no `project.json` |
 | `--json` | imprime só o resumo |
+
+Roteiro pronto do criador, sem o LLM escrever nada:
+
+```bash
+python -m engine.pipeline --roteiro roteiro.txt --segundos 40
+```
+
+As cenas saem do texto: parágrafos separados por linha em branco viram uma cena
+cada; dentro de um parágrafo, itens numerados ou com marcador também; e um bloco
+único sem marcador vira uma cena por frase, que é o ritmo do Shorts. A primeira
+linha `# Título` vale como título do vídeo; sem ela o título vem do card da
+primeira cena. O card é a primeira frase da fala, cortada em 60 caracteres numa
+fronteira de palavra. No quadro queimado ele é cortado de novo em 32
+(`CARTAO_QUEIMADO`) com o número avisado na linha de progresso: a 88 px, mais que
+isso desce sobre a legenda e cobre o personagem. A fala inteira continua no áudio e
+na legenda. Uma linha `Visual:` dentro do bloco é o pedido que vai para a
+GPU naquela cena — ela não é falada e vale para todas as cenas cortadas do bloco.
+Um JSON com `titulo` e `cenas` também é aceito quando o texto começa com `{`. O que
+não cabe no alvo é recusado com o número medido, em vez de ser cortado em silêncio.
+
+Movimento por cena na sua própria GPU:
+
+```bash
+python -m engine.pipeline --roteiro roteiro.txt --segundos 40 --visual video
+```
+
+`--visual video` escreve animação de verdade por cena na GPU AMD e o FFmpeg fecha o
+ciclo na duração da fala já montada em a1. O módulo vem da pilha do processo, não de
+configuração: com `torch.version.hip` (o `.venv-rocm`), AnimateDiff **V3** sobre o
+`toonyou_beta6`, 25 passos e guia 8 em 384×672; sem ele, o **Lightning** destilado de 4
+passos sobre SD1.5 — que é ~40× mais lento na mesma RX 9060 XT e faz a cena balançar em
+vez de gesticular. Por isso toda corrida de animação se faz pelo interpretador ROCm. Os
+quadros de cada cena vêm do roteiro e o custo por cena foi medido nos dois regimes: ~34 s
+de GPU no V3 (16 quadros, 25 passos, 384×672) contra 308–323 s no Lightning, onde a cena 1
+paga o montar do cano com 444 s. `--visual imagem` é a porta leve — uma imagem SD1.5
+fp16 em 512×768 com tiling de VAE e o push-in do FFmpeg sobre ela, ~21 s de amostragem.
+A flag sozinha vale `video`. Na página `/editor` a mesma escolha é o seletor **Visual por
+cena**. A primeira execução baixa o módulo de movimento (0,91 GB) e o SD1.5 (~2 GB). Sem
+GPU ou sem a pilha instalada, o job para com a mensagem do que falta; sem `--visual`, o
+fundo continua a paleta de catálogo. A porta de animação pede a placa quase só para ela:
+com outros apps usando a GPU no meio da corrida, o DirectML recusa a alocação e a
+mensagem manda voltar para `--visual imagem`.
+
+`--movimento svd` troca de família de modelo: um still forte do toonyou **sem**
+condicionamento de vídeo vira a imagem de partida do SVD-XT, que entrega 25 quadros em
+576×1024 (o 9:16 exato). Foi o caminho que segurou quatro personagens se mexendo na mesma
+folha — Δ 24,47 com o tronco acima da cabeça e das pernas, contra o Δ uniforme e baixo do
+módulo, que é fervura de textura sobre uma pose só. Custa: 7 min 56 s de sintonização do
+MIOpen no passo 0, ~21 s por passo depois e pico de 12,07 GB, ou perto de 2 h de
+placa para um short de 12 cenas. O primeiro `--movimento svd` baixa o SVD-XT (9,3 GB em fp16;
+o fp32 do repo é o dobro e não caberia). Nunca vem do `auto`; é pedido. Está em
+[docs/ARQUITETURA.md](docs/ARQUITETURA.md) a conta inteira.
+
+O pedido que vai para o modelo é em inglês porque o codificador de texto do SD1.5 só
+lê inglês: a narração em português entra como ruído e o desenho perde o padrão de
+cena a cena. Com o roteiro do LLM a âncora vem no campo `visual` de cada cena; com
+`--roteiro` seu, vem da linha `Visual:`. Dois personagens na mesma cena funcionam
+quando cada um é descrito pelas mesmas palavras em todas as cenas — foi assim que a
+barbearia saiu com o tatu e o ouriço reconhecíveis —, mas o modelo ainda acrescenta uma
+terceira figura de vez em quando. Sem âncora escrita o pipeline avisa na linha de
+progresso e manda a fala crua. Uma semente só para o roteiro inteiro
+(`semente_do_roteiro`, derivada do título): ruído inicial diferente por cena troca o
+traço do personagem.
 
 Sem servidor LLM, mas com mídia sua:
 
@@ -138,6 +210,9 @@ python -m engine.delivery output/<arquivo>.mp4
 | Medir/normalizar um arquivo pronto | `python -m engine.delivery arquivo.mp4 [--medir]` |
 | Agente de IA no terminal | `python -m engine.editor_agent` — o comando `status` testa o servidor |
 | Editor web com o agente de timeline | `python -m engine.server`, página `/editor` |
+| Roteiro colado → Short entregue | página `/editor`, botão **Criar vídeo** (servidor no ar) |
+| Short com animação por cena na GPU | `python -m engine.pipeline --roteiro arquivo.txt --visual video` |
+| Short por still forte + SVD-XT (25 quadros, ~2 h de placa) | `python -m engine.pipeline --roteiro arquivo.txt --visual video --movimento svd` |
 
 ---
 
@@ -287,7 +362,7 @@ servidor reais em memória e confere `initialize`, `list_tools` e `call_tool`.
 ## Testes
 
 ```bash
-python -m pytest tests -q   # 1065 passed
+python -m pytest tests -q   # 1125 passed
 npx vitest run              # 29 passed
 npx tsc --noEmit            # limpo
 python -m engine.skills_install --check   # 23 locais nos dois diretórios

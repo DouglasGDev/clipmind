@@ -8,7 +8,7 @@ fluxo feliz sem suíte de testes; **planejado** = não existe.
 ## Como verificar
 
 ```bash
-python -m pytest tests -q     # 1065 passed em ~2 min — 119,7s e 208s medidos na mesma árvore, as provas de mídia variam com o cache
+python -m pytest tests -q     # 1125 passed em 153,02s — 119,7s e 208s já medidos na mesma árvore, as provas de mídia variam com o cache
                             # (motor, render, análise, skills, instalador, MCP, API, agentes, pipeline, entrega, provedores de IA)
 npx vitest run                # 29 passed (presets do YouTube e catálogo de fundos)
 npx tsc --noEmit              # limpo
@@ -283,6 +283,222 @@ faltava.
   `test_arquivo_apagado_da_fonte_sai_da_copia`, e tirar o `mkdir` recursivo
   quebra 8 testes.
 
+### Gerar vídeo de qualquer roteiro pela página (medido em 2026-12-22)
+
+O pedido foi gerar um vídeo de IA de qualquer roteiro, com três escolhas do
+operador: as duas portas de entrada (roteiro colado e ideia para o LLM), o visual
+de cada cena e a superfície — a página `/editor`.
+
+- **Roteiro do criador sem o LLM** (`engine/pipeline.py`): `roteiro_de_texto`
+  corta o texto em cenas de forma determinística — parágrafos separados por linha
+  em branco, itens numerados ou com marcador, e um bloco único sem marcador vira
+  uma cena por frase. `# Título` na primeira linha vale como título; o card de
+  cada cena é a primeira frase cortada em 60 caracteres numa fronteira de palavra;
+  texto começando com `{` passa direto por `validar_roteiro`. Na CLI é
+  `--roteiro arquivo` (`-` lê do stdin). O que não cabe no alvo é recusado com o
+  número medido, em vez de cortado em silêncio.
+- **Progresso sem inventar linha** (`engine/pipeline.py`): `_progresso` imprime
+  `[pipeline] …` e entrega a mesma linha a um ouvinte registrado por
+  `definir_ouvinte`. O ouvinte é um `contextvars.ContextVar`, não um global:
+  `asyncio.to_thread` copia o contexto, então dois jobs simultâneos não dividem o
+  mesmo ouvinte.
+- **A rota** (`engine/editor_api.py`): `POST /api/editor/gerar` confere o corpo
+  (campos desconhecidos, roteiro e ideia vazios, `formato` só `shorts`, `segundos`
+  entre 1 e 300), cria o job e devolve o registro; `GET /api/editor/geracoes`
+  lista da mais recente para a mais velha e `GET /api/editor/geracoes/{job_id}`
+  devolve o progresso acumulado. O job roda o pipeline em `asyncio.to_thread` e
+  broadcasta `editor_geracao` no `/ws`. Não passa pelo `MANAGER` do render legado:
+  ele exige um projeto que já existe.
+- **A página** (`templates/editor.html`, `static/editor.js`, `static/editor.css`):
+  o botão **Criar vídeo** na topbar abre o diálogo com roteiro, ideia e segundos;
+  a lista de progresso só mostra linhas que o pipeline imprimiu; o cartão de
+  resultado traz duração, cenas, cues, fundo, "Abrir o projeto", "Ver no monitor"
+  e o link de download. Um job que ainda está rodando é restaurado depois do
+  reload. Voz e tema ficaram de fora do diálogo de propósito: não há rota que
+  liste vozes e fundos, e a regra do repo é não mostrar dado que não existe no
+  backend.
+- **Medido ponta a ponta**: `POST /api/editor/gerar` com 3 cenas e `segundos: 20`
+  chega a `done` em 29,5s com 9 linhas de progresso, e o MP4 mede −14,01 LUFS /
+  −2,01 dBTP / LRA 2,8. Um segundo run, pela página, de 2 cenas, saiu com 8,65 s
+  de vídeo medindo −14,0 LUFS / −1,52 dBTP / LRA 3,9 e 1.707.014 bytes no
+  `/download`; o monitor ficou com `readyState 4` na fonte `/preview/…` e o novo id
+  apareceu selecionado no seletor depois de "Abrir o projeto".
+- **Prova de mutação**: 7 mutações nos gates novos (roteiro não repassado, ouvinte
+  não registrado, formato, faixa de segundos, ordem da listagem, contexto contra
+  global e entrega da linha) — todas recusadas pelo teste indicado, com cada
+  arquivo restaurado byte a byte e o sha256 conferido.
+- **O que não foi possível**: o clique do mouse. O Browser embutido não entrega
+  eventos de ponteiro nem de teclado à página (`visibilityState: hidden`,
+  `attached: false`); um botão que já existia na página falha do mesmo jeito e
+  nenhum `click`/`pointerdown`/`keydown` chegou aos escutas de diagnóstico, então
+  o fluxo foi percorrido pelos manipuladores da própria página e conferido no DOM.
+  O `take_screenshot` saiu `NATIVE_BROWSER_VIEWPORT_UNAVAILABLE`.
+- **Gates na árvore final**: `python -m pytest tests -q` → 1093 passed em 151,87s;
+  `npx vitest run` → 29 passed; `npx tsc --noEmit` limpo; `node --check
+  static/editor.js` ok; `python -m engine.skills_install --check` e
+  `python -m engine.mcp_server --check` saem 0.
+
+### O visual de cada cena sai da GPU AMD (medido em 2026-12-23)
+
+O pedido era "clipes de vídeo de IA" por cena, e depois, com razão: *"quero aquele
+que faz animação de fato, não foto estática"*. `engine/visual_ia.py` tem duas
+portas, cada uma com geração + montagem, e `montar_visuais` escolhe pela flag
+`--visual video|imagem` (sozinha vale `video`) ou pelo seletor **Visual por cena**
+da página `/editor`.
+
+- **A porta de animação é AnimateDiff-Lightning**: módulo de movimento destilado
+  para 4 passos (0,91 GB) sobre SD1.5 fp16, 16 quadros por geração em 384×672,
+  `guidance_scale=1.0`. O que sai é desenho animado de fato — as patas da raposa
+  mudam de fase entre quadros, medido como diferença média de 11,48 a 46,11 em
+  0–255 entre vizinhos. `montar_clipe_de_quadros` fecha o ciclo ida-e-volta na
+  duração da fala, então nenhum quadro fica parado no fim da cena.
+- **A correção que tornou isso possível**: `UNetMotionModel` não implementa
+  `set_attention_slice`, então o `pipe.enable_attention_slicing()` da pipeline não
+  instalava nada e cada atenção pedia a matriz inteira de `(quadros·cabeças, seq,
+  seq)` — a recusada foi exatamente 4 161 798 144 bytes, o que bate com 384×672×16
+  em fp32 (`upcast_attention` é o padrão do SD1.5). `_cano_animacao` desliga
+  `upcast_attention`/`upcast_softmax` e chama `Attention.set_attention_slice(8)`
+  nos 74 módulos, um por um.
+- **A afirmação falsa que rabisso desta rodada**: eu havia escrito que a máquina tem
+  4 GB de VRAM e que por isso SDXL não cabe. Não tem. É uma Radeon RX 9060 XT de
+  16 GB; o `AdapterRAM` do WMI reporta 4 293 918 720 porque o campo é de 32 bits e
+  trunca. Blocos de até 12 GB foram alocados num processo ocioso (13 GB recusado),
+  e `torch_directml` não expõe contador de uso — só `gpu_memory()`, que devolve
+  zeros. O que limita é o DirectML por alocação, não a placa. SDXL continua sem
+  testar: nada nesta máquina depende dele.
+- **Tempo medido**: de 166 a 186 s por cena na porta de animação — três corridas de
+  384×672×16 a 4 passos deram 166,4 s, 181,0 s e 185,5 s — e 231,4 s a 512×768, que
+  também cabe, mas é 2:3 e o corte para 9:16 perde 16% da largura, contra 1,5% de
+  384×672. Montar o cano custa de 12 a 20 s uma vez por processo. Na porta de imagem,
+  com os pesos em disco, cada quadro sai em ~21 s de amostragem (25 passos).
+- **A porta de animação quer a GPU quase só para ela**: a primeira corrida ponta a
+  ponta falhou no decoder do VAE com 66 060 288 bytes recusados — depois dos 4
+  passos, quando a amostragem inteira coube. A mesma cena gerou sozinha logo depois
+  (181,0 s), com e sem o Piper no processo, então o que faltou foi espaço, não a
+  pilha. Não medi qual co-residente ocupou a placa.
+- **O que a porta de imagem preserva**: SD1.5 fp16 em retrato 512×768 com o decoder
+  em tiling — o bloco contíguo de ~1 GB do VAE inteiro é recusado, e o
+  `tile_overlap_factor = 0.5` existe porque o overlap padrão de 0.25 deixava uma
+  faixa horizontal na imagem (comparação na mesma semente).
+- **Defeito achado pela corrida ponta a ponta**: as duas portas arredondavam a
+  duração para o número de quadros mais próximo, e 4,91 s viravam 147 quadros =
+  4,900 s (`animar_imagem`) ou 4,833 s (`montar_clipe_de_quadros`) — o clipe ficava
+  mais curto que a fala e o motor recusava a entrada com
+  `Saída 00:00:04 maior que a duração de visual_01.mp4`. `_quadros_na_faixa` arredonda
+  para cima agora, e o teste de integração mede o arquivo no ffprobe em vez de
+  confiar no `out_point` que a própria timeline pediu.
+- **O primeiro conserto não bastava (mesma corrida, 2026-12-23)**: com a conta
+  arredondada para cima, o run ainda parou na cena 2 — `visual_01.mp4` fechou em 148
+  quadros (4,933 s) para 4,9459 s de fala, `visual_02.mp4` em 130 (4,333 s) para
+  4,3886 s e `visual_03.mp4` em 98 (3,267 s) para 3,3205 s. Causa: o `setpts`
+  esticava `voltas × duração_do_ciclo`, mas N quadros ocupam N−1 intervalos — o último
+  quadro da fonte pousa um intervalo antes da soma e o filtro `fps` fica sem matéria no
+  rabo; o `-frames:v` é teto, não piso. Agora o fator vai até `(voltas·N − 1)/nativo`
+  mais um quadro de folga e o corte fecha na conta exata: as 9 durações conferidas
+  (4,9459 / 4,3886 / 3,3205 / 4,91 / 0,5 / 2 / 3 / 6,7 / 12,34 s) batem o alvo nas duas
+  portas. O gate novo parametriza as falas reais recusadas e faz a conta do lado do
+  teste, sem importar o helper — com a fórmula antiga ele fica vermelho nos mesmos
+  148/149, 130/132 e 98/100 medidos no arquivo.
+- **Entrega medida (porta `imagem`)**: 9,02 s de vídeo, 7 cues, 3 visuais; −14,02 LUFS /
+  −1,63 dBTP / LRA 1,2; h264 High `yuv420p` `tv` `bt709`, AAC 48 kHz estéreo. O
+  quadro 60 do MP4 final mostra o visual da cena com o card e a legenda por palavra
+  por cima.
+- **Entrega medida (porta `video`, 2026-12-23)**: `--roteiro .tmp/roteiro_anim.txt
+  --segundos 12 --visual video` levou 9m31s de ponta a ponta e fechou em 12,800 s /
+  382 quadros / 1080×1920 / 30 fps / 18,3 MB com 10 cues e três clipes animados.
+  `engine.delivery --medir` no arquivo final: −13,88 LUFS, true peak −1,5 dBTP,
+  LRA 1,7, h264 High `yuv420p` `tv` `bt709`, AAC 48 kHz estéreo, `ok: true`. O
+  movimento está no MP4 entregue, não só nos PNGs: quatro amostras de 0,3 s dentro da
+  cena 1 deram diferença média de 31,0 a 51,3 em 0–255 com bbox cobrindo o quadro
+  inteiro (0,0,1080,1920).
+- **O que a animação não é**: não é modelo texto-para-vídeo, não há keyframe nem
+  auto-reframe. São 16 quadros = 1,33 s de tela a 12 fps repetidos em ciclo
+  ida-e-volta; cena mais longa que ~2,7 s repete o movimento. A nitidez é a do
+  SD1.5 ampliado para 1080×1920. No quadro 1,60 s do MP4 entregue, visível a olho:
+  o upscale de 384 para 1080 deixa banding vertical no fundo liso e o modelo compõe a
+  cena com a raposa repetida em dois tamanhos — é o que cabe em 4 passos de amostragem
+  numa janela de 16 quadros, não um bug da montagem.
+- **Por que a janela para em 16**: 24 e 32 quadros rodam nesta GPU (233,0 s e
+  192,4 s, ambos caibem), mas a imagem se desfaz depois do primeiro bloco nativo do
+  módulo — a diferença entre vizinhos, 11,5–46,1 com 16, vira 56,5–103,0 com 24 e o
+  quadro 17 de 32 já não tem raposa nenhuma. Conferido nos PNGs salvos, não só no
+  número.
+- **Sem GPU, sem fingimento**: `VisualError` sobe com a mensagem do que falta e a
+  transação não deixa clipe pela metade; a geração acontece fora do lock da loja.
+  Se o DirectML recusar a janela, a mensagem manda rodar `--visual imagem`. Sem
+  `--visual`, o fundo continua a paleta de catálogo.
+- **Gates novos**: `tests/test_visual_ia.py` mede o clipe no ffprobe (1080×1920,
+  30/1, `yuv420p`, a conta exata de quadros), prova que o quadro se mexe até o fim
+  da fala, e as recusas (sem quadros, quadro faltando, sem GPU);
+  `tests/test_pipeline.py` confere os dois modos apontando para portas
+  diferentes, o modo inexistente, a fala ausente e a GPU fora; `tests/test_api.py`
+  confere o repasse do seletor e o 400 no modo inválido.
+- **Na página**: o DOM real traz o `<select id="gerar-visual">` com as três opções e
+  `static/editor.js` manda o valor no corpo do `POST`; o clique do mouse continua
+  sem chegar à página (mesma limitação de 2026-12-22).
+- **Gates na árvore final (2026-12-23)**: `python -m pytest tests -q` → 1125 passed,
+  0 falhas, 153,02s; `npx vitest run` → 29 passed; `npx tsc --noEmit` limpo;
+  `python -m engine.skills_install --check` → 23 locais nos dois diretórios com as 14
+  oficiais preservadas; `python -m engine.mcp_server --check` → 21 ferramentas;
+  `python -m engine.delivery --medir` no MP4 animado → `ok: true`. O gate de skills
+  pegou a própria edição desta rodada: a `description` de `motion-graphics` foi
+  reescrita com 175 caracteres e o catálogo corta em 140, então a frase foi encurtada
+  (117) antes do verde.
+
+## Rodada do contra-plano (medido em 2026-12-23, noite)
+
+O Short da barbearia entregue às 19:58 foi recusado pelo criador: "ficou tudo
+deformado". A causa foi separada em três defeitos independentes e cada um foi medido
+antes de mexer.
+
+- **A receita estava fora da receita do módulo.** `_cano_animacao` derivava o nome do
+  arquivo do global, então pedir `passos=8` carregava o módulo de 4 e a sonda anterior
+  concluiu que "o 8-step é lento e ruim" comparando coisa errada. Agora o número pedido
+  escolhe o arquivo (`animatediff_lightning_{passos}step_diffusers.safetensors`) e a
+  cache é por `(modelo_base, passos)`; `PASSOS_DISPONIVEIS = (4, 8)` recusa antes da GPU
+  um número sem arquivo.
+- **Ablação de 4 variantes na RX 9060 XT** (mesma cena, mesma semente 20261223, 16
+  quadros, 384×672): A guia 1.0/4 passos 201,1 s · B guia 1.6/4 passos 344,5 s (+71%) ·
+  C guia 1.0/8 passos 268,4 s · D guia 1.0/8 passos 512×768 385,2 s. O guia 1.6 comprou
+  um quadro *mais parado* (delta 11,23 contra 15,57) por quase o dobro do tempo, e a
+  resolução maior piorou a deriva (0,382). Ficou A: `GUIA_ANIMACAO = 1.0`.
+- **O controle dos dois sujeitos** (E um personagem 175,1 s, F dois personagens 138,1
+  s) respondeu o que a ablação não podia: com dois sujeitos a anatomia segura, mas o
+  texugo e o ouriço viraram dois humanos genéricos com uma terceira mancha branca, e a
+  deriva interna subiu de 0,132 para 0,177 nos mesmos quadros crus. E≡A byte a byte nas
+  duas réguas, o que provou que a pipeline é determinística com semente fixa.
+- **A legenda soldada no rosto não era limite do motor.** `add_subtitle_clip` cortava
+  `margin_v` em 400 px por teto fixo; o teto agora é a altura do quadro menos a fonte
+  (`_margem_maxima`). A pipeline pede `position="inferior"` com `margin_v=672`, que é a
+  zona segura de base do Shorts: no MP4 entregue a faixa de texto branco medida vai de
+  y=1188 a y=1239, com a borda segura em 1248.
+- **Regra nova no roteirista**: `SISTEMA_ROTEIRO` passou a exigir UM personagem por
+  `Visual:`, em plano médio, olhando para fora do quadro e alternando o lado — a
+  conversa se resolve em contra-plano, não em plano único. Teste no prompt para a regra
+  não ser editada fora sem querer.
+- **Controle do visual virou etapa do pipeline** (`engine/qualidade_visual.py`,
+  `controlar_visuais`, roda antes do render). Duas réguas no clipe entregue, 4 cortes
+  por MP4: `movimento` (|Δluma| médio entre vizinhos — pega quadro congelado) e `deriva`
+  (paleta do primeiro quadro ao pior dos demais — pega o derretimento). O teto
+  `DERIVA_MAXIMA = 0.25` foi calibrado entre as duas pontas medidas na mesma porta: o
+  run de contra-plano deu 0,103 / 0,142 / 0,218 / 0,219 e o Short deformado deu 0,279 /
+  0,309 / 0,279. A distância de paleta *entre* cenas é informativa e não gateia — o caso
+  ruim ficou MAIS parecido entre si (0,490) que o bom (0,511), porque figura genérica é
+  parecida com figura genérica. O veredito sai no progresso da página `/editor` e no
+  resumo JSON em `controle_visual`.
+- **O run de contra-plano entregue**: `python -m engine.pipeline
+  --roteiro .tmp/roteiro_contra_plano.txt --visual video --segundos 25` → projeto
+  `p_fe370c774e`, 4 cenas, 15 cues, 17,102 s, 138 s de GPU por cena (medido pelos
+  mtimes dos MP4). `engine.delivery --medir`: −14,15 LUFS, true peak −1,49 dBTP, LRA 1,9,
+  h264 High `yuv420p` `tv` `bt709`, AAC 48 kHz estéreo, `ok: true`.
+- **O que ainda não está certo, olhando os quadros**: o traço, a paleta e a anatomia
+  seguraram, mas a *identidade* do personagem não — o barbeiro da cena 1 (cabelo azul,
+  camisa rosa) não é o da cena 3 (careca, camisa branca). Contra-plano resolve a
+  deformação, não a continuidade de personagem. É o próximo passo.
+- **Gates da rodada**: `python -m pytest tests -q` → 1153 passed; `npx vitest run` → 29
+  passed; `npx tsc --noEmit` limpo; `python -m engine.skills_install --check` → 23 locais
+  com as 14 oficiais preservadas; `python -m engine.mcp_server --check` → 21 ferramentas.
+
 ## Feito na rodada anterior
 
 - **Curva de pico de áudio por instante** (`editor_analysis.py`, `kind="peaks"`):
@@ -452,6 +668,226 @@ escondia.
 
 ## Pendente (próxima rodada)
 
+- **Janela de animação mais longa**: 16 quadros cobrem 1,33 s de tela e o ciclo
+  ida-e-volta repete o movimento em cena longa. Passar disso já cabe na GPU e roda,
+  mas degrada — o problema é numérico (fp16 no DirectML depois do bloco nativo do
+  módulo), não de memória. Não há correção medida ainda.
+- **Custo por cena da porta de animação**: de 308 a 323 s medidos a 384×672×16 com
+  `GUIA_ANIMACAO=1.6` (a cena 1 paga o montar do cano: 444 s). Um Short de 8 cenas leva
+  ~43 min só de GPU; a guia 1.0 custava de 164 a 188 s porque fazia lote metade, e a
+  porta de imagem continua sendo a escolha quando o prazo aperta.
+- **Identidade de personagem entre cenas segue aberta**: a âncora de visual (mesmas
+  palavras descrevendo o personagem em toda cena) baixou a distância de paleta média de
+  0,616 para 0,487 na régua corrigida (`scripts/mede_paleta.py`), mas o design não
+  segurou — a cena 2 do teste da raposa saiu mancha e a cena 3 voltou com duas raposas.
+  A base de desenho animado foi testada e recusada: `frankjoshua/toonyou_beta6` na mesma
+  cena e semente montou o cano em 40,2 s e gastou de 310 a 331 s na cena (contra 368,7 s
+  do SD1.5), porém o movimento médio entre quadros caiu de 13,04/255 para 2,08/255 — retrato
+  que respira — e a cena de dois personagens virou close de um só. Verbo de ação no pedido
+  não acordou a base: o pedido parado deu Δ 1,99 e o cheio de ação deu Δ 1,45. Ficou o SD1.5.
+- **Régua de movimento**: `scripts/mede_movimento.py` mede o Δmédio de luminância entre
+  quadros consecutivos, que é o número atrás de "tem animação de fato". SD1.5 na cena da
+  barbearia deu 13,04 de média com saltos de 44,1 e 30,1 em dois pares — move e troca o
+  desenho no meio do clipe, o "zuado" relatado. Faltava as duas coisas, e elas se separam:
+  amplitude sobe o Δ (16,11 → 24,44 com a escala 1.15) sem mover o sujeito, e coerência é o
+  que falta para o Δ virar deslocamento. Ver a medição de `ESCALA_MOVIMENTO` abaixo.
+- **Uma semente para o roteiro inteiro**: `semente_do_roteiro` deriva do título por
+  sha256 e `montar_visuais` passa a mesma para todas as cenas; antes cada cena subia com
+  ruído inicial próprio, que é metade do desenho. Implementado e testado em
+  `tests/test_pipeline.py`; o efeito medido na paleta vem da corrida da barbearia.
+- **Cena condicionada na cena anterior, implementado e medido (2026-12-24)**: `ancora` em
+  `vi.gerar_quadros` liga o `AnimateDiffVideoToVideoPipeline` (o `Img2Video` que a ideia pedia
+  não existe no diffusers 0.31.0) e `montar_visuais` passa o MP4 da cena anterior para as
+  seguintes. As medições abaixo têm o backend no nome porque o `auto` decide o módulo pela pilha:
+  as cinco primeiras rodaram no `python` do PATH, que é torch 2.4.1+cpu + DirectML, e por isso
+  fecharam em Lightning/SD1.5 a 4 passos e guia 1,0 — `int(4 × 0,6)` = 2 passos de denoise, que
+  não é o caminho entregue. Na mesma semente e âncora, com o último quadro repetido nos 16
+  lugares: 0,45/1,0 dá Δ 1,34; 0,60/1,0 dá Δ 2,64 com âncora→q1 0,103; 0,60/1,5 dá Δ 5,93 a
+  0,148; 0,60/1,8 dá Δ 14,21 a 0,223; 0,75/1,5 dá Δ 30,60 a 0,553 e o desenho vira confete.
+  Trocar o frame pela **cauda animada** do clipe (16 quadros lidos com `-sseof`) deu Δ 7,54 com
+  deriva interna 0,057 e âncora→q1 0,157: +27% de movimento pelo mesmo preço de identidade, e o
+  módulo destilado de 8 passos (4 efetivos) deu Δ 6,08 a 0,161 — o mesmo balanço, vassoura ausente.
+- **No cano certo a âncora trava o personagem e o formato dela é indiferente (2026-12-24)**: a
+  mesma cena no `.venv-rocm` (torch 2.14.0+rocm10.1.0, `em_rocm()` verdadeiro, `auto` → V3 sobre
+  o toonyou a 25 passos e guia 8, força 0,6, escala 1,5, 16 quadros) deu **cauda Δ 10,38 · pico
+  11,17 · deriva 0,052 · âncora→q1 0,113** contra **quadro único Δ 9,97 · pico 10,80 · deriva
+  0,043 · âncora→q1 0,128**. É ~4× o movimento do Lightning na mesma receita e a identidade fica
+  bem dentro da régua, mas as duas folhas são o mesmo texugo na mesma pose — mão no bolso, cabeça
+  que vira, boca que abre no quadro 12 — sem vassoura. O ganho de cauda sobre quadro único era do
+  orçamento de passos (2 efetivos), não do formato: com 15 passos efetivos o módulo já tem de onde
+  sair. O que resta é o gesto, e as alavancas são a força do SDEdit e o gancho do módulo.
+- **A curva força × escala sob V3/ROCm, medida folha a folha (2026-12-24)**: mesma cena, mesma
+  semente, cauda do clipe 1 como âncora, no formato Δ médio / âncora→q1 — 0,60/1,0 (o padrão
+  anterior do engine) dá **6,73 / 0,098**; 0,45/1,5 dá 8,57 / 0,081; 0,60/1,5 dá 10,38 / 0,113;
+  0,75/1,5 dá **12,73 / 0,179**; 0,60/1,8 dá 17,48 / 0,175; 0,90/1,0 dá 9,44 / 0,248; 0,90/1,5 dá
+  15,71 / 0,290; e o controle **sem âncora** a 1,5 dá 21,77 / 0,385. A curva é monotônica dos dois
+  lados: a âncora é o freio do movimento e a força é o pedal — o que a sonda 6 não tinha mostrado
+  é que a identidade aguenta até ~0,90 aqui, porque 15 passos efetivos re-denoiseiam de verdade,
+  coisa que os 2 passos do Lightning não faziam. Olhando as folhas, porém, 0,60/1,8 não é mais
+  animado que 0,60/1,5: o Δ extra é a parede virando mosaico com o texugo na mesma pose, e a 0,90
+  quem aparece é outro personagem com outra roupa. Ficou **0,75 de força com 1,5 de escala**
+  (`FORCA_CONDICIONAMENTO`, `ESCALA_CONDICIONAMENTO`): quase o dobro do movimento do padrão antigo
+  com a identidade dentro de `DERIVA_MAXIMA`. O gesto continua problema do modelo, não da
+  regulagem — o controle sem âncora é o único quadro em que a vassoura aparece na mão dele.
+- **Traço digital entrou, 24 quadros não (2026-12-24)**: quatro casos no V3/ROCm, mesma semente,
+  âncora na cauda do clipe 1, dois personagens no pedido, no formato Δ / deriva interna /
+  âncora→q1 — 16 quadros com o traço atual dão 12,31 / 0,066 / 0,168; 24 com o atual dão
+  15,22 / **0,257** / 0,228; 24 com o digital dão 16,98 / **0,369** / 0,324; 16 com o digital dão
+  **15,01 / 0,093 / 0,164**. Os dois casos de 24 quadros estouram `DERIVA_MAXIMA` (0,25) e a
+  folha mostra o sujeito dissolvendo em borrão a partir do segundo bloco, que é a assinatura de
+  pedir mais quadros que o `n_local_frames` nativo do módulo — o teto de 16 continua teto. O
+  digital venceu nos três números e é o novo `ESTILO_ANIMACAO`; ele compra contorno e
+  saturação, não cell limpo de estúdio: a pincelada é do checkpoint. E o quadro com dois
+  personagens segurou (barbeiro de pé + ouriço no banco, Δ 15,01, régua verde), o que derruba a
+  nota antiga de "dois sujeitos não são suportados", medida sob Lightning a guia 1,0.
+- **O caco do fundo é da escala condicionada, não da força nem do traço (2026-12-24)**: o short de
+  8 cenas entregue com âncora na cena 1 passou nas duas réguas (movimento 10,8–16,7, deriva
+  0,027–0,106) e a folha da cena 2 mostra a parede estourada em cacos em todo quadro depois da
+  âncora, com a cena 1 sem âncora limpa. Seis casos na mesma semente e na mesma âncora, no
+  formato Δ / deriva / âncora→q1: 0,60/1,5 digital → 11,78 / 0,044 / 0,102 · 0,60/1,5 traço
+  antigo → 11,73 / 0,041 / 0,102 · 0,75/1,5 digital com "simple background" → 14,45 / 0,038 /
+  0,130 · 0,60/1,0 → 8,16 / 0,128 / 0,128 · 0,75/1,2 → **9,82 / 0,062 / 0,133**. Força e prompt
+  não movem a agulha do caco; a escala 1,5 → 1,2 move, e a folha de 1,2 está com o muro inteiro.
+  `ESCALA_CONDICIONAMENTO` cai para 1,2. A régua de deriva marcou 0,038 no caso quebrado: é a
+  mesma cegueira do grão em escala 2,0, caco tem paleta estatisticamente estável, então quem
+  julga o fundo é a folha, não o número.
+- **Identidade de espécie no pedido (2026-12-24)**: "the stout badger barber with grey fur"
+  renderiza HUMANO de avental com brasão de texugo; "anthropomorphic badger, black and white
+  striped head, white snout" na mesma semente e no mesmo cano sem âncora deu Δ 10,92 / deriva
+  0,095 com as duas figuras animalizadas e o fundo limpo. A palavra que decide é `anthropomorphic`.
+- **O codificador cortava o verbo (2026-12-24)**: o `text_encoder` do SD1.5 é CLIP e trava em 77
+  tokens — o que passa da borda não vira ruído, não entra. O `gerar_quadros` prefixava
+  `ESTILO_ANIMACAO` (28 tokens medidos com o `CLIPTokenizer` do `openai/clip-vit-large-patch14`) e
+  as linhas `Visual:` do roteiro de 12 cenas tinham 50–58, somando 77–85: **11 das 12 estouravam e
+  o trecho cortado era o final da frase, que é onde mora a ação**. É a causa mecânica do "não tá
+  animado" que a régua de movimento não pega: o Δ vem do fundo, o gesto nunca foi pedido. A ordem
+  agora é pedido → traço, e `_avisa_corte_do_codificador` escreve no stderr quando estoura. Com a
+  identidade em 17 tokens ("the anthro badger barber with grey striped head, round glasses, blue
+  apron") e a ação na frente, as 12 cenas fecham em 60–67 tokens, folga de 10.
+- **O verbo sobreviveu e o gesto ainda não veio (2026-12-24)**: o short de 12 cenas no V3/ROCm
+  com a ordem pedido → traço e `ESCALA_CONDICIONAMENTO = 1,2` não imprimiu nenhum aviso de corte
+  (0 linhas "corta em 77" em `.tmp/short_60_v3.log`) e as 12 folhas seguraram o fundo — sem cacos,
+  `controle visual` entre mov 7,2–10,4 e deriva 0,054–0,142. Duas coisas não seguraram:
+  (1) a espécie, porque o roteiro usou "the anthro badger barber" e a palavra que decide, medida
+  acima, é `anthropomorphic` — a folha mostra humano de cabelo verde, não texugo; (2) o gesto, e
+  aí a régua mente: fatiando o quadro em faixas, o Δ é quase igual na cabeça, no tronco e nas
+  pernas (c1 8,5/9,2/9,5; c3 10,2/12,5/11,7; c12 7,4/9,4/9,0). Movimento articulado concentraria o
+  Δ no tronco e deixaria as pernas paradas; Δ uniforme é fervura de textura sobre a mesma pose.
+  `MOVIMENTO_PISO = 0,5` não separa as duas coisas — quem julga continua sendo a folha.
+- **Still forte → SVD ligado no engine (2026-12-24)**: `MOVIMENTOS` ganhou `"svd"` e o caminho é
+  `_cano_still` (toonyou puro, sem módulo) → `_cano_svd` (`StableVideoDiffusionPipeline`,
+  `variant="fp16"` do cache) → 25 quadros em 576×1024, que é o 9:16 exato. A âncora deixa de ser
+  material de vídeo-para-vídeo e vira a **imagem de partida** do still com `strength=forca`
+  (SDEdit numa imagem só). Motivo medido: o Δ uniforme por faixa do corpo é fervura, e o mesmo
+  checkpoint sem condicionamento de vídeo entregou quatro personagens e um cenário inteiro (48 s,
+  pico 5,40 GB, semente 4242). Custo na placa: 7 min 56 s de sintonização do MIOpen no passo 0 e
+  **20,9–22,9 s/passo** no regime quente, ~9,5 min de denoise por cena a 25 passos — perto de 2 h
+  para 12 cenas. `svd` não sai do `auto` e recusa o DirectML na mensagem (UNet3D, tensor 5D). O cano
+  do SVD não aceita `guidance_scale` — a conta dele é `min_guidance_scale`/`max_guidance_scale`, e
+  pedir a outra derruba a chamada. `.gitignore` ganhou `.venv-*/`: o venv ROCm é multi-GB e estava
+  à mostra no `git status`.
+- **O SVD segurou a composição com movimento (2026-12-24)**: a sonda (`.tmp/sonda_svd.py`,
+  still do toonyou reaproveitado → SVD-XT fp16, 25 quadros de 576×1024, `motion_bucket_id` 180,
+  25 passos) fechou **pico 12,07 GB** na RX 9060 XT — cabe nos 16 GB. Δ médio **24,47**
+  (min 22,81 / max 25,35) contra 7,2–10,4 do AnimateDiff, e o que decide é a divisão por faixa:
+  **topo 16,6 · meio 31,8 · base 25,0**. O tronco se mexe mais que a cabeça e mais que as pernas,
+  que é a assinatura de articulação; o V3 dava as três faixas praticamente iguais, que é fervura.
+  Na folha os quatro personagens continuam quatro do quadro 1 ao 25, com avental azul, óculos e o
+  balcão da barbearia no lugar, e os braços mudam de posição entre quadros. Custo medido do trecho
+  de vídeo: 16 min 23 s os 25 passos, sendo 7 min 56 s só no passo 0 (sintonização do MIOpen) e
+  **20,75–22,93 s/passo** no regime quente. O que a folha não esconde: o enquadramento abre um
+  pouco no quadro 21 e a régua de deriva continua cega a personagem — quem confirmou os quatro
+  foram os quadros olhados, não o `controle visual`.
+- **O negativo proibia o que o roteiro pede**: `extra animals, two animals` estavam em
+  `NEGATIVO_ANIMACAO` para matar o fantasma da raposa e brigavam com cena de dois
+  personagens conversando. Saiu do padrão; `duplicate subject` fica.
+- **Há alavanca de amplitude, e ela não compra animação**: o diffusers 0.31.0 não expõe
+  `motion_scale`, mas o `AnimateDiffTransformer3D` que o `MotionAdapter` monta soma o ramo
+  de movimento como `output = hidden_states + residual` logo depois do `proj_out`. Um
+  `register_forward_hook` naquele `proj_out` é o controle (21 sítios medidos), exposto em
+  `ESCALA_MOVIMENTO`. Medido em 2026-12-23 com semente e guia fixos: 1.0 dá Δ 16,11/255,
+  1.15 dá Δ 24,44 e 2.0 dá Δ 106,61 com o desenho desaparecido — grão colorido sem cena,
+  que passou no controle visual pela deriva mais baixa da série (0,119) e é o que obrigou o
+  teto de movimento. A folha de quadros de 1.15 mostra por que subir a escala não é
+  animar: a pose do texugo é a mesma do primeiro ao último quadro e o que oscila são a cor
+  do avental, a do chapéu e o espelho, que vira mancha. A sonda que cala o ramo (escala
+  1e-9) fecha o diagnóstico e inverte a suspeita: Δ sobe para 62,23 com 96,2% dos pixels
+  mudando e deriva 0,428 — sem o módulo, os 16 quadros são denoises independentes do mesmo
+  prompt e a cena se desfaz. O Δ é em U com mínimo exatamente em 1.0 (0 → 62,23 · 1.0 →
+  15,57 · 1.15 → 24,44 · 1.40 → 111,19): o módulo é o que segura a coerência, e congelar é
+  o que ele faz bem. Verbo de ação na base embarcada também não resolveu — o texugo
+  empurrando a porta deu Δ 17,89 contra 15,57, e a folha mostra um texugo ajoelhado que não
+  abre porta nenhuma do quadro 3 ao 8. Animação de personagem precisa de modelo treinado em
+  vídeo, não de ajuste neste.
+- **O gargalo do modelo treinado em vídeo era o backend, não a VRAM**: o SVD-XT carrega no
+  DirectML em 15,0 s e morre na execução com `RuntimeError: the dimesion of at::Tensor must
+  be 4 or lower, but got 5` — medido em 6×256×256×6 passos e 14×320×576×10 passos. O UNet3D
+  trabalha em 5D do começo ao fim, então o cano nunca rodou ali, e pelo mesmo mecanismo Wan,
+  LTX, Hunyuan e CogVideoX caem igual. O índice da AMD (`https://stable.repo.amd.com/rocm/
+  whl-next/`) tem wheels `win_amd64` para `gfx1200`, que é a RX 9060 XT, inclusive `cp310` —
+  o mesmo Python 3.10.11 do repo, sem migrar de versão. Instalação em `.venv-rocm` com
+  `--system-site-packages` (torch 115 MB + kernels `amd_torch_device_gfx1200` 51 MB +
+  `rocm_sdk_device_gfx1200` 378 MB) e o resultado é o que o DirectML nunca deu: `torch
+  2.14.0+rocm10.1.0`, `torch.version.hip 7.16.26385`, `torch.cuda.is_available() True`,
+  `torch.cuda.get_device_name(0) == "AMD Radeon RX 9060 XT"`. O venv sombreia o torch só
+  para si; o stack DirectML global continua o de antes.
+- **A VRAM de 16 GB estourava por causa do backend de atenção, não do modelo**: sem
+  `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1`, o torch 2.14 em gfx1200 reporta flash e
+  mem-efficient indisponíveis e o `scaled_dot_product_attention` cai no caminho math, que
+  materializa `(lote·cabeças, seq, seq)`. Medido direto na matriz: `seq 40960` pediu
+  **50,00 GiB** e deu OOM; no cano do SVD a mesma conta apareceu como uma alocação única de
+  **15,82 GiB** em `attention_processor.py:2383`. Com a flag, `flash/mem_efficient/math/cudnn`
+  ficam `True` (`is_flash_attention_available() True`, `is_ck_sdpa_available() False` — o CK
+  SDPA não suporta gfx1200) e o mesmo `seq 40960` custa **0,08 GB em 0,08 s**. No regime do
+  SD1.5 em 512², 4 passos: **0,35 → 0,12 s/passo** e pico **5,00 → 3,04 GB**, contra os
+  ~4,84 s/quadro·passo medidos no DirectML na mesma placa (**~40×**). Consequência prática: os
+  knobs de emergência do engine — `set_attention_slice(8)` e o `enable_model_cpu_offload` —
+  deixam de ser o que viabiliza o modelo; o que viabiliza é a flag.
+- **O primeiro pedido de cada processo não é o tempo de regime**: o MIOpen desta instalação
+  não traz banco de kernels (zero arquivos `.fdb.txt` em `_rocm_sdk_libraries/bin/`, e o log
+  avisa `File is unreadable: ...gfx120020.HIP.fdb.txt`), então ele sintoniza cada convolução
+  na hora. Medido: SD1.5 17,8 s no iter 1 contra 1,4 s no iter 3, e o primeiro passo do SVD
+  74,04 s contra 1–2 s nos seguintes. Comparar o número frio com outro run é erro de medição;
+  a mitigação é um `MIOPEN_USER_DB_PATH` persistente fora do repo
+  (`%LOCALAPPDATA%/miopen-clipmind`), para o banco não virar lixo de git.
+- **A porta `video` escolhe o módulo de movimento pela pilha** (`_resolver_movimento` em
+  `engine/visual_ia.py`): onde `torch.version.hip` existe vai o AnimateDiff V3
+  (`guoyww/animatediff-motion-adapter-v1-5-3`, fp16, 20 sítios `AnimateDiffTransformer3D`,
+  `proj_in (320, 320)`), com a receita não-destilada `PASSOS_V3 = 25` e `GUIA_V3 = 8.0`; onde
+  é DirectML continua o Lightning destilado em 4 passos e guia 1.0, porque os passos do V3 não
+  têm arquivo destilado ali. O `_preparar_rocm()` acende a flag da atenção fundida e aponta o
+  banco do MIOpen de dentro do motor — nada de lancador — e a fatia de atenção
+  (`set_attention_slice(8)`) ficou só no DirectML: os probes de V3 rodaram sem ela em 5,70 GB
+  de pico. Medido no Short do texugo (3 cenas, 384×672, 16 quadros): **34 s e 35 s por cena**
+  de GPU+montagem (`mtime` 05:38:31 → 05:39:06 → 05:39:40, 1,14 s/iteração em 26 iterações) e
+  **4min00s do roteiro ao MP4 entregue**, contra os 17m54s das mesmas três cenas sob DirectML.
+- **O controle por escala é o que prova o módulo no circuito**: no mesmo processo, mesma
+  semente e mesmo prompt, zerar o ramo de movimento leva o Δ da região do boneco de **45,16
+  para 106,27** e não mexe no fundo (83,26 → 80,93) — ou seja, o que o V3 faz é segurar o
+  personagem, e o custo dele é **+16,7 s** por clipe de 16 quadros.
+- **Palavra de estampa no pedido vira zebra no quadro inteiro**: "striped apron" com a âncora
+  `ESTILO_ANIMACAO` ("flat colors, thick outlines") levou o Δ entre quadros vizinhos de **29,93
+  (avental azul) a 78,47 (listrado)**, com o fundo listrado junto. A regra de roteiro do
+  `engine/pipeline.py` agora proíbe estampa na descrição do personagem e pede as MESMAS
+  palavras em todas as cenas.
+- **A alavanca da qualidade era o checkpoint, não o aspecto nem o guia**: seis casos medidos em
+  2026-12-24 na mesma semente (512×512, 25 passos, guia 8, âncora e negativo do engine) — com o
+  SD1.5 fotográfico o V3 fecha o quadro em estampa azul-sobre-areia sem personagem em guia 8
+  (Δ 37,42), guia 4 (33,78), prosa com objeto na mão (26,76) e sem âncora (35,02); a sonda de
+  aspecto provou que o formato não é a causa (384×672 Δ 55,44, 512×512 Δ 37,42, 512×768 Δ 42,48
+  — todos listra). Trocando **só o checkpoint** para `frankjoshua/toonyou_beta6`, a mesma receita
+  deu Δ 9,57 com o mesmo sujeito nos 16 quadros, e em 384×672 (retrato do engine) Δ 7,93 / 8,93 /
+  9,53 em ~32 s por cena. Por isso `MODELO_VISUAL_ANIMACAO` entra seguindo o módulo: o toonyou
+  tinha sido recusado em 2026-12-23 sob Lightning a 4 passos e guia 1,0 (Δ 2,08, retrato que
+  respira), então a porta de imagem fica no SD1.5.
+- **O que o toonyou entrega e o que ele ainda não entrega**: o sujeito coerente valia DENTRO da
+  cena, não entre cenas — com a mesma semente e a mesma frase de identidade, a cena da porta
+  desenhou uma moça de cabelo verde e a da navalha um homem de óculos escuros, e a paleta das duas
+  não casava. Isso a âncora resolveu (medido na sonda 6: âncora→q1 0,113 e deriva interna 0,052 no
+  V3 sobre ROCm, e as três folhas mostram o mesmo sujeito). O que o checkpoint não entrega é o
+  **verbo** do pedido: com 25 passos, guia 8 e CFG ligado, a frase "sweeping the floor in wide
+  strokes, the broom moving" não faz aparecer a vassoura nem sair da pose — as alavancas do engine
+  (força 0,45→0,75, escala 1,0→1,8) mudam o quanto o fundo cintila, não o que o personagem faz.
 - **Waveform na timeline e curva do projeto inteiro**: a curva existe no painel
   de análise, por clipe medido; não é uma faixa de waveform contínua e não tem
   cache.

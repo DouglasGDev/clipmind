@@ -1628,6 +1628,38 @@ dialog h2 {
     padding: 12px;
 }
 
+#gerar-dialog {
+    width: min(640px, calc(100vw - 32px));
+}
+
+#gerar-roteiro {
+    font-family: Consolas, "Cascadia Mono", monospace;
+    line-height: 1.5;
+}
+
+.gerar-progresso {
+    margin: 0;
+    padding: 8px 10px 8px 26px;
+    max-height: 168px;
+    overflow-y: auto;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    font-size: 10.5px;
+    line-height: 1.6;
+    color: var(--muted);
+}
+
+.gerar-resultado {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 9px 10px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+}
+
 .dialog-actions {
     display: flex;
     justify-content: flex-end;

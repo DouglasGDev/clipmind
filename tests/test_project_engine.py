@@ -450,6 +450,32 @@ def test_subtitle_position_aceita_so_posicoes_validas(store):
 
 
 @requires_media
+def test_a_margem_da_legenda_sobe_ate_a_borda_do_quadro(store):
+    """
+    O teto da margem vertical é a altura do projeto, não um número fixo.
+
+    Com 400 px, um 1080x1920 não consegue colocar a legenda na borda da zona segura
+    de base (672 px) — ela ficava presa no centro, em cima do personagem.
+    """
+    projeto = store.create("Vertical", width=1080, height=1920)
+    with store.edit(projeto["id"], "legenda") as vivo:
+        clipe = add_subtitle_clip(
+            vivo, "s1", str(MEDIA / "legenda.srt"), font_size=60,
+            position="inferior", margin_v=672,
+        )
+        assert clipe["subtitle"]["margin_v"] == 672
+        # acima do quadro não faz sentido: a legenda sairia da tela
+        set_clip_properties(vivo, clipe["id"], subtitle_margin_v=9999)
+        assert get_clip(vivo, clipe["id"])[1]["subtitle"]["margin_v"] == 1920 - 60
+    projeto_hd = store.create("Horizontal")
+    with store.edit(projeto_hd["id"], "legenda") as vivo:
+        baixo = add_subtitle_clip(
+            vivo, "s1", str(MEDIA / "legenda.srt"), font_size=22, margin_v=1080 - 22
+        )
+        assert baixo["subtitle"]["margin_v"] == 1080 - 22
+
+
+@requires_media
 def test_transicao_somente_fade_e_limitada(store):
     projeto = store.create("Transicao")
     with store.edit(projeto["id"], "add") as vivo:

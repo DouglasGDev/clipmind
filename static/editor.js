@@ -121,6 +121,8 @@ const state = {
     answerShown: false,
     aiConnected: null,
     openQcJobId: null,
+    geracao: null,
+    geracaoTimer: null,
 };
 
 async function api(url, options = {}) {
@@ -440,6 +442,8 @@ function handleWS(data) {
     } else if (data.type === "ai_provedor") {
         $("#chat-messages").innerHTML = "";
         carregarPainelIA();
+    } else if (data.type === "editor_geracao") {
+        if (state.geracao && data.job_id === state.geracao.id) pollGeracao();
     }
 }
 
@@ -2092,6 +2096,154 @@ async function handleJobAction(action, jobId) {
     }
 }
 
+/* ------------------------------------------------------------- criar do zero */
+
+function renderGeracao(job) {
+    state.geracao = job || null;
+    const estado = $("#gerar-estado");
+    const lista = $("#gerar-progresso");
+    const resultado = $("#gerar-resultado");
+    const enviar = $("#gerar-enviar");
+    if (!job) {
+        lista.hidden = true;
+        lista.innerHTML = "";
+        resultado.hidden = true;
+        resultado.innerHTML = "";
+        estado.textContent = "";
+        enviar.disabled = false;
+        return;
+    }
+    const linhas = job.progresso || [];
+    lista.hidden = !linhas.length;
+    lista.innerHTML = linhas.map((linha) => `<li>${escapeHtml(linha)}</li>`).join("");
+    lista.scrollTop = lista.scrollHeight;
+    enviar.disabled = job.status === "running";
+    ensureGeracaoPolling();
+
+    if (job.status === "running") {
+        estado.textContent = job.origem === "roteiro"
+            ? "Gerando o vídeo do roteiro colado…"
+            : "Gerando o vídeo da ideia, com o roteiro escrito pelo LLM…";
+        resultado.hidden = true;
+        return;
+    }
+    if (job.status === "error") {
+        estado.textContent = "A geração falhou.";
+        resultado.hidden = false;
+        resultado.innerHTML = `<div class="job-error">${escapeHtml(job.erro || "Sem mensagem de erro")}</div>`;
+        return;
+    }
+    const resumo = job.resumo || {};
+    const nome = basename(job.saida || "");
+    estado.textContent = "Vídeo pronto.";
+    resultado.hidden = false;
+    resultado.innerHTML = `
+        <div class="job-top">
+            <span class="job-kind">short</span>
+            <span class="job-status ${escapeHtml(job.status)}">${escapeHtml(jobStatusLabel(job.status))}</span>
+        </div>
+        <span class="job-name" title="${escapeHtml(job.saida || "")}">${escapeHtml(resumo.titulo || nome)}</span>
+        <span class="job-name">${Number(resumo.duracao || 0).toFixed(1)} s · ${resumo.cenas || 0} cenas · ${resumo.cues || 0} cues · fundo ${escapeHtml(resumo.fundo || "preto")}</span>
+        ${nome ? `<div class="job-actions">
+            <button type="button" data-gerar="abrir" data-job="${escapeHtml(job.id)}">Abrir o projeto</button>
+            <button type="button" data-gerar="monitor" data-job="${escapeHtml(job.id)}">Ver no monitor</button>
+            <a href="/download/${encodeURIComponent(nome)}">Baixar</a>
+        </div>` : ""}`;
+}
+
+function ensureGeracaoPolling() {
+    const rodando = state.geracao && state.geracao.status === "running";
+    if (rodando && !state.geracaoTimer) {
+        state.geracaoTimer = setInterval(pollGeracao, 1200);
+    } else if (!rodando && state.geracaoTimer) {
+        clearInterval(state.geracaoTimer);
+        state.geracaoTimer = null;
+    }
+}
+
+async function pollGeracao() {
+    if (!state.geracao || state.geracao.status !== "running") return;
+    const anterior = state.geracao.id;
+    try {
+        const data = await api(`/api/editor/geracoes/${encodeURIComponent(anterior)}`);
+        const job = data.job;
+        if (!job || job.id !== anterior) return;
+        const mudou = job.status !== "running";
+        renderGeracao(job);
+        if (!mudou) return;
+        if (job.status === "done") {
+            refreshProjects().catch(() => {});
+            toast(`Vídeo pronto: ${job.resumo?.titulo || basename(job.saida || "")}`, "ok");
+        } else {
+            toast(job.erro || "A geração falhou", "error");
+        }
+    } catch {
+        // mantém o poll: o servidor pode estar ocupado no render
+    }
+}
+
+function abrirDialogGerar() {
+    if (state.geracao) renderGeracao(state.geracao);
+    $("#gerar-dialog").showModal();
+    $("#gerar-roteiro").focus();
+}
+
+async function enviarGerar(event) {
+    event.preventDefault();
+    const roteiro = $("#gerar-roteiro").value;
+    const prompt = $("#gerar-prompt").value.trim();
+    if (!roteiro.trim() && !prompt) {
+        toast("Escreva o roteiro ou, pelo menos, a ideia do vídeo", "error");
+        return;
+    }
+    $("#gerar-estado").textContent = "";
+    $("#gerar-resultado").hidden = true;
+    $("#gerar-resultado").innerHTML = "";
+    $("#gerar-progresso").hidden = true;
+    $("#gerar-progresso").innerHTML = "";
+    $("#gerar-enviar").disabled = true;
+    try {
+        const data = await api("/api/editor/gerar", {
+            method: "POST",
+            body: {
+                roteiro,
+                prompt,
+                segundos: Number($("#gerar-segundos").value || 40),
+                formato: "shorts",
+                visual: $("#gerar-visual").value,
+            },
+        });
+        renderGeracao(data.job);
+    } catch (error) {
+        $("#gerar-enviar").disabled = false;
+        toast(error.message, "error");
+    }
+}
+
+async function acaoGeracao(acao, jobId) {
+    const job = state.geracao;
+    if (!job || job.id !== jobId) return;
+    $("#gerar-dialog").close();
+    if (acao === "abrir" && job.projeto_id) {
+        await openProject(job.projeto_id, true);
+        return;
+    }
+    if (acao === "monitor" && job.saida) {
+        const nome = basename(job.saida);
+        setProgramSource(`/preview/${encodeURIComponent(nome)}?v=${Date.now()}`, nome);
+    }
+}
+
+async function restaurarGeracao() {
+    try {
+        const data = await api("/api/editor/geracoes");
+        const viva = (data.jobs || []).find((job) => job.status === "running");
+        if (viva) renderGeracao(viva);
+    } catch {
+        // silencioso: sem histórico o botão continua funcionando
+    }
+}
+
 /* ----------------------------------------------------------------- monitor */
 
 function setProgramSource(url, label, switchTab = true) {
@@ -2476,6 +2628,13 @@ function bindEvents() {
         if (event.target.value) openProject(event.target.value, true);
     });
     $("#new-project-btn").addEventListener("click", openProjectDialog);
+    $("#gerar-btn").addEventListener("click", abrirDialogGerar);
+    $("#gerar-fechar").addEventListener("click", () => $("#gerar-dialog").close());
+    $("#gerar-form").addEventListener("submit", enviarGerar);
+    $("#gerar-resultado").addEventListener("click", (event) => {
+        const button = event.target.closest("[data-gerar]");
+        if (button) acaoGeracao(button.dataset.gerar, button.dataset.job).catch((error) => toast(error.message, "error"));
+    });
     $("#np-cancel").addEventListener("click", () => $("#project-dialog").close());
     $("#project-form").addEventListener("submit", createProject);
     $("#np-preset").addEventListener("change", (event) => {
@@ -2700,6 +2859,7 @@ async function init() {
     loadStatus();
     carregarPainelIA();
     await Promise.allSettled([loadSkills(), loadUploads()]);
+    await restaurarGeracao();
     try {
         await loadProjects();
     } catch (error) {

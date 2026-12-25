@@ -567,6 +567,18 @@ def srt_duration(path: str | Path) -> float:
     return _round(fim)
 
 
+def _margem_maxima(project: dict, font_size: int) -> int:
+    """
+    Teto da margem vertical da legenda: a altura do quadro, não um número fixo.
+
+    Um teto de 400 px prendia a legenda no centro de um 1080x1920, em cima do
+    personagem que o modelo desenha no meio do quadro. Para subir a legenda até a
+    borda da zona segura de base do Shorts são necessários ~680 px.
+    """
+    altura = int((project.get("settings") or {}).get("height") or 0) or 1920
+    return max(0, altura - max(8, int(font_size)))
+
+
 def add_subtitle_clip(
     project: dict,
     track_id: str = "s1",
@@ -593,10 +605,11 @@ def add_subtitle_clip(
     _check_collision(track, inicio, dur)
 
     clip = _base_clip("subtitle", str(arquivo.resolve()), arquivo.name, inicio, 0, dur)
+    fonte = max(8, min(120, int(font_size)))
     clip["subtitle"] = {
-        "font_size": max(8, min(120, int(font_size))),
+        "font_size": fonte,
         "color": normalize_color(color or "white", "cor da legenda"),
-        "margin_v": max(0, min(400, int(margin_v))),
+        "margin_v": max(0, min(_margem_maxima(project, fonte), int(margin_v))),
         "position": position,
     }
     track["clips"].append(clip)
@@ -921,7 +934,9 @@ def set_clip_properties(project: dict, clip_id: str, ripple: bool = False, **pro
         elif chave == "subtitle_margin_v":
             if clip["type"] != "subtitle":
                 raise ProjectError("subtitle_margin_v só se aplica a legendas")
-            clip.setdefault("subtitle", {})["margin_v"] = max(0, min(400, int(float(valor))))
+            sub = clip.setdefault("subtitle", {})
+            teto = _margem_maxima(project, int(sub.get("font_size", 22) or 22))
+            sub["margin_v"] = max(0, min(teto, int(float(valor))))
         elif chave == "subtitle_position":
             if clip["type"] != "subtitle":
                 raise ProjectError("subtitle_position só se aplica a legendas")

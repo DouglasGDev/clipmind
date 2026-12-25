@@ -1,7 +1,7 @@
 ---
 name: motion-graphics
 title: Motion Graphics e Títulos
-description: Títulos estáticos com posição, cor, caixa e fade, empilhados na faixa t1; sem keyframes, a animação real não existe no ClipMind.
+description: Títulos estáticos com posição, cor, caixa e fade na faixa t1; sem keyframes — movimento vem de clipes gerados na GPU.
 triggers: título, cartela, texto na tela, tipografia, abertura, créditos, grafismo, lower third
 tools: inspect_edit_project, add_timeline_text, set_timeline_clip, move_timeline_clip, trim_timeline_clip, split_timeline_clip, delete_timeline_clip, add_timeline_marker, validate_timeline, render_timeline, check_render_job
 ---

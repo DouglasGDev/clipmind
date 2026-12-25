@@ -30,7 +30,7 @@ Produzir vídeo vertical de 15–60 s com gancho nos primeiros 1–2 s, ritmo de
 3. Para preencher, `set_timeline_clip(transform_scale=3.16)` cobre 1080x1920 e mostra ~31% da largura; ajuste `transform_x` em ±1.100 px e confira plano a plano.
 4. Gancho na ação ou rosto; sem fade >0,2 s nos primeiros 2 s.
 5. Duração 15–60 s (ideal 20–45). Grave a sugestão: `analyze_timeline_clip(kind="scenes", threshold=20, apply_candidates=true)` escreve as trocas de plano como marcadores `cenas`; `analyze_timeline_clip(kind="silence", noise=-35, min_pause=0.25, apply_candidates=true)`, as pausas como regiões `pausas`. Revise na régua e no inspetor e corte nesses tempos com `trim_timeline_clip`/`split_timeline_clip` + `delete_timeline_clip(confirm=true, ripple=true)`. Para reanalisar com outros parâmetros, `clear_timeline_annotations` primeiro. 1,5–3 s por plano, 6–12 cortes em 30 s.
-6. Legendas `s1`: `.srt` manual, 9–11, `margin_v=55–65`, 2 linhas e 3–6 palavras; 10 ≈ 67 px e 60 ≈ 400 px.
+6. Legendas `s1`: `.srt` manual, 9–11, 2 linhas e 3–6 palavras. `margin_v` vai de 0 até a altura do quadro menos a fonte (1860 px em 1080×1920 com fonte 60); no Short do pipeline a borda da zona segura de base pede `position="inferior"` com `margin_v=672`, porque em `centro` a legenda cai em y≈960, em cima do rosto.
 7. Títulos `t1`: 64–88 px, 2 linhas, `topo`/`centro`, fundo; posições fixas.
 8. Valide, prévia, `done`, exporte `preview=false`, CRF 20–22 (18–20 em movimento).
 

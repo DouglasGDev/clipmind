@@ -21,6 +21,7 @@
         <div class="project-switcher">
             <button id="toggle-media" class="btn btn-small btn-ghost" type="button">Mídia</button>
             <select id="project-select" aria-label="Projeto ativo"></select>
+            <button id="gerar-btn" class="btn btn-small btn-primary" type="button">Criar vídeo</button>
             <button id="new-project-btn" class="btn btn-small" type="button">Novo projeto</button>
             <span id="project-meta" class="project-meta"></span>
         </div>
@@ -289,6 +290,44 @@
             <div class="dialog-actions">
                 <button id="np-cancel" class="btn btn-small btn-ghost" type="button">Cancelar</button>
                 <button class="btn btn-small btn-primary" type="submit">Criar</button>
+            </div>
+        </form>
+    </dialog>
+
+    <dialog id="gerar-dialog">
+        <form id="gerar-form">
+            <h2>Criar do zero</h2>
+            <p class="hint">
+                Cole o roteiro pronto: um parágrafo por cena, itens numerados ou texto corrido
+                (aqui cada frase vira uma cena). Com o roteiro vazio, a ideia vai para o LLM
+                local escolhido na aba IA. Uma linha <code>Visual:</code> no começo do bloco é o
+                pedido que vai para a GPU naquela cena, em inglês, com um sujeito só; ela não é
+                falada. A saída é Short 1080x1920 a 30 fps, entregue em −14 LUFS.
+            </p>
+            <label class="ed-field">Roteiro
+                <textarea id="gerar-roteiro" rows="9" spellcheck="false"
+                          placeholder="# Título do vídeo&#10;&#10;Visual: a red fox crossing a pine forest at dawn&#10;Primeira cena.&#10;&#10;Segunda cena."></textarea>
+            </label>
+            <label class="ed-field">Ideia (só quando o roteiro está vazio)
+                <input id="gerar-prompt" placeholder="Ex: três motivos para tomar sol de manhã sem celular"
+                       autocomplete="off">
+            </label>
+            <label class="ed-field">Segundos de fala
+                <input id="gerar-segundos" type="number" min="1" max="300" step="1" value="40">
+            </label>
+            <label class="ed-field">Visual por cena
+                <select id="gerar-visual">
+                    <option value="video">Animação gerada na GPU (AnimateDiff-Lightning)</option>
+                    <option value="imagem">Imagem gerada na GPU + push-in</option>
+                    <option value="">Nenhum (fundo na paleta de catálogo)</option>
+                </select>
+            </label>
+            <p id="gerar-estado" class="hint"></p>
+            <ol id="gerar-progresso" class="gerar-progresso" hidden></ol>
+            <div id="gerar-resultado" class="gerar-resultado" hidden></div>
+            <div class="dialog-actions">
+                <button id="gerar-fechar" class="btn btn-small btn-ghost" type="button">Fechar</button>
+                <button id="gerar-enviar" class="btn btn-small btn-primary" type="submit">Gerar vídeo</button>
             </div>
         </form>
     </dialog>

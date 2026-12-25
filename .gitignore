@@ -14,6 +14,7 @@ Python/
 # Virtual environments
 venv/
 .venv/
+.venv-*/
 env/
 
 # IDE
@@ -55,3 +56,6 @@ desktop.ini
 # novo tem que entregar o catálogo aos agentes sem passo extra.
 .claude/skills/remotion-*/
 .agents/skills/remotion-*/
+
+# Bancada do agente (sondas, folhas de contato, logs de corrida)
+.tmp/

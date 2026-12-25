@@ -101,21 +101,45 @@ profile é o x264 a partir do preset (`slow` → High), e o render nunca sobresc
 
 ## 6. Criação do zero — `engine/pipeline.py`
 
-`python -m engine.pipeline "ideia"` amarra seis etapas, todas com ferramenta
-real e sem placeholder de dados:
+`python -m engine.pipeline "ideia"` amarra sete etapas, a sexta opcional, todas
+com ferramenta real e sem placeholder de dados:
 
-1. `gerar_roteiro` — LLM local por HTTP OpenAI-compatível (`engine/llm.py`),
-   com a estrutura pedida como JSON Schema, JSON consertado numa segunda ida e
-   orçamento de fala conferido: o teto de palavras vai escrito na peça (modelo
-   não conta segundos) e o roteiro acima de 1,5× do alvo pedido é recusado antes
-   de gastar TTS e render;
+1. roteiro, por uma de duas portas:
+   - `gerar_roteiro` — LLM local por HTTP OpenAI-compatível (`engine/llm.py`),
+     com a estrutura pedida como JSON Schema, JSON consertado numa segunda ida e
+     orçamento de fala conferido: o teto de palavras vai escrito na peça (modelo
+     não conta segundos) e o roteiro acima de 1,5× do alvo pedido é recusado antes
+     de gastar TTS e render;
+   - `roteiro_de_texto` — o texto do criador vira cenas sem o LLM escrever nada:
+     parágrafos separados por linha em branco, itens numerados ou com marcador, e
+     um bloco único sem marcador cortado por frase. `# Título` na primeira linha
+     vale como título do vídeo; o card de cada cena é a primeira frase da fala
+     cortada em 60 caracteres numa fronteira de palavra. Texto começando com `{`
+     passa direto por `validar_roteiro`;
+
+   As duas portas convergem em `validar_roteiro`, que mede o orçamento de fala e
+   recusa o que não cabe no alvo com o número medido.
 2. `gerar_midias` — Piper TTS, um WAV por cena;
 3. `gerar_midias` — `legenda.srt` com o timing de palavra dos alinhamentos; o
    piso de leitura de 0,45 s de cada tela é cortado no início da seguinte, então
    nenhuma cue invade a outra;
 4. `aplicar_fundo` — paleta estável derivada do prompt (`sha256`, não `hash()`);
 5. `montar_timeline` — a1/t1/s1 pelo motor, com o título dentro da zona segura;
-6. `renderizar` — render do núcleo, conferência das etiquetas e `normalizar`.
+6. `montar_visuais` — opcional, ligada por `--visual video|imagem` ou pelo seletor
+   da página: animação por cena na GPU AMD (`engine/visual_ia.py`, torch com ROCm ou
+   torch-directml + diffusers; AnimateDiff V3 sobre SD1.5 fp16 onde há ROCm,
+   Lightning destilado onde é DirectML) montada pelo
+   FFmpeg no tempo da fala já gravada em a1, ou a porta leve de imagem + push-in;
+   sem a pilha ou sem GPU o `VisualError` sobe
+   com a mensagem do que falta e a transação não deixa clipe pela metade;
+7. `renderizar` — render do núcleo, conferência das etiquetas e `normalizar`.
+
+Cada etapa chama `_progresso`, que imprime `[pipeline] …` no console e, se
+alguém registrou um ouvinte com `definir_ouvinte`, entrega a mesma linha a ele.
+O ouvinte vive num `contextvars.ContextVar` de propósito: a página do editor roda
+o pipeline em `asyncio.to_thread` e dois jobs simultâneos não podem dividir o
+mesmo ouvinte. Nada de progresso estimado — a linha mostrada é a que o pipeline
+imprimiu.
 
 ## 7. Agente e skills
 
@@ -205,13 +229,26 @@ real e sem placeholder de dados:
 | Pipeline | `python -m engine.pipeline` | prompt → Short entregue |
 | Entrega | `python -m engine.delivery` | JSON medido e o arquivo normalizado |
 | Web legado | `python -m engine.server` | editor profissional + catálogo de ferramentas |
+| Criar do zero na página | botão **Criar vídeo** em `/editor` | roteiro colado ou ideia → progresso → MP4 medido |
 | Skills nos agentes | `python -m engine.skills_install` | espelho de `skills/` em `.claude/skills` e `.agents/skills` |
 | MCP | `python -m engine.mcp_server` | as 21 ferramentas do agente em stdio, para IDE |
 
+A criação do zero pela página passa por três rotas de `engine/editor_api.py`:
+`POST /api/editor/gerar` cria o job e devolve o registro,
+`GET /api/editor/geracoes` lista o histórico da mais recente para a mais velha e
+`GET /api/editor/geracoes/{job_id}` devolve o job com o progresso acumulado. O
+histórico vive na memória do processo de propósito — o arquivo é o `project.json`
+que o pipeline escreve, e reiniciar o servidor não promete recuperar gerações.
+O job não passa pelo `MANAGER` do render legado: ele precisa de um projeto que já
+existe, e aqui o projeto é criado do zero. O pedido só aceita `shorts`, porque o
+pipeline cria 1080×1920 a 30 fps e os presets de mesa recusam esse documento no
+render; a recusa vem com o motivo em vez de um render perdido.
+
 ## 10. Estado medido
 
-- `python -m pytest tests -q` → 1065 passed, 1 warning de lib instalada, em ~2 min
-  (119,7s e 208s medidos na mesma árvore).
+- `python -m pytest tests -q` → 1102 passed, 1 warning de lib instalada, em 119,29s
+  (119,29s, 119,7s, 129,24s, 151,87s e 208s medidos na mesma árvore em rodadas
+  diferentes).
 - `npx vitest run` → 29 passed (presets de entrega + catálogo/legibilidade dos fundos).
 - `npx tsc --noEmit` → limpo.
 - Escolha de IA medida na página (2026-12-05): o roster do OpenCode chega inteiro ao
@@ -246,6 +283,18 @@ real e sem placeholder de dados:
   dois `move_clip` sobrepostos recusados pelo guarda de colisão e três passos de
   `undo` até o estado exato. O histórico de undo vive no processo (`self._undo`); as
   versões do projeto é que estão em disco.
+- Roteiro colado pela página (2026-12-22, sem LLM): `POST /api/editor/gerar` com um
+  roteiro de 3 cenas e `segundos: 20` chega a `done` em 29,5s, com as 9 linhas de
+  progresso que o próprio pipeline imprimiu; o MP4 mede −14,01 LUFS / −2,01 dBTP /
+  LRA 2,8 (h264 High / `yuv420p` / `tv` / `bt709`, AAC 48 kHz). Um segundo run,
+  desta vez de 2 cenas, saiu com 8,65 s de vídeo medindo −14,0 LUFS / −1,52 dBTP /
+  LRA 3,9 e 1.707.014 bytes servidos no `/download`. O clique do mouse não foi
+  possível nesta máquina: o Browser embutido não entrega eventos de ponteiro nem de
+  teclado à página (`visibilityState: hidden`, `attached: false`) — o mesmo acontece
+  com um botão que já existia na página — então o fluxo foi percorrido pelos
+  manipuladores da própria página, e o diálogo, a lista de progresso, o cartão de
+  resultado, "Ver no monitor" (`readyState 4` na fonte `/preview/…`) e "Abrir o
+  projeto" (novo id selecionado no seletor) foram conferidos no DOM real.
 
 ## 11. Limites conhecidos
 
@@ -265,3 +314,121 @@ o roteiro ponta a ponta), e o chat da timeline roda contra qualquer HTTP
 OpenAI-compatível sem token, como o `ollama` local da 11434. Ou seja: a HTTP do
 Studio é que depende da chave no ambiente do processo; o tool calling não depende de
 nuvem.
+
+As cenas do pipeline do zero recebem uma paleta de catálogo como fundo, card e
+legenda por palavra; com `--visual` cada cena ganha movimento na GPU AMD e clipe na
+faixa de vídeo (`engine/visual_ia.py`), por duas portas. `--visual video` gera 16
+quadros com AnimateDiff em 384×672 fp16 — módulo e base saem da pilha
+(`_resolver_movimento`): V3 não-destilado onde há ROCm (25 passos, guia 8,0) sobre o
+toonyou, que é o checkpoint que segura desenho (o SD1.5 fotográfico, a guia 8, fecha o quadro
+em estampa — medido em 2026-12-24) — ou Lightning destilado para 4 passos onde é DirectML
+(0,91 GB) sobre SD1.5 — e o FFmpeg fecha o ciclo ida-e-volta na
+duração da fala; `--visual imagem` gera um quadro em 512×768 e dá a ele o push-in
+do `zoompan`. O contêiner fecha em `_quadros_na_faixa`, que arredonda para cima: um
+clipe mais curto que a fala faz o motor recusar o `out_point` da faixa v1. Arredondar
+para cima não basta — o `setpts` da porta animada tem que esticar o ciclo até o vão
+real da fonte, `(voltas·N − 1)/nativo`, porque N quadros ocupam N−1 intervalos.
+Esticar até a soma das voltas deixa o filtro `fps` sem matéria no rabo e o clipe sai
+de 1 a 3 quadros curtos: 4,39 s de fala viraram 4,33 s medidos no arquivo.
+`gerar_quadros` fecha o pedido com `ESTILO_ANIMACAO` ("clean digital 2D animation,
+flat cel colors, crisp vector lines, bright saturated palette, smooth shading, no painterly
+texture"): sem a âncora o SD1.5 lê a narração como foto e o
+resultado não é desenho animado. O traço vai DEPOIS da prosa porque o `text_encoder` é CLIP e
+trava em 77 tokens — o que passa da borda é descartado, e prefixar 28 tokens de estilo
+derrubava o verbo das cenas mais longas (11 de 12 no roteiro de 2026-12-24). O pedido é em inglês porque o codificador de texto
+do SD1.5 só lê inglês, e vem do campo `visual` da cena — escrito pelo LLM no roteiro
+ou pela linha `Visual:` do roteiro do criador; sem âncora vai a prosa em português e
+o pipeline avisa. Medido em 2026-12-23 com a mesma cena e a mesma semente: a 135,7 s
+com `guidance_scale=1.0` e sem prompt negativo o sujeito sai duplicado no quadro e a
+paleta não casa com a cena vizinha; a 286,7 s com `GUIA_ANIMACAO=1.6` e
+`NEGATIVO_ANIMACAO` o desenho do personagem se segura. O guia acima de 1.0 dobra o
+lote — é esse o preço. Oito passos no lugar de quatro custaram 551,4 s e pioraram: o
+corpo da raposa virou mancha laranja solta voando sobre uma raposa sentada congelada,
+então `PASSOS_ANIMACAO` fica em 4 (o módulo é destilado para essa conta). Dois sujeitos
+no mesmo pedido também saem deformados — "raposa e um pássaro na fila" fez o modelo
+pintar os dois; um sujeito por cena é a regra que segura o desenho. Medido nesta máquina
+em 2026-12-23 com `GUIA_ANIMACAO=1.6`: de 308 a 323 s por cena na porta de animação
+pelas `mtime` dos clipes entregues (a cena 1 marcou 444 s porque paga o montar do cano;
+17m54s para as três) — contra os 164 a 188 s da mesma porta a guia 1.0, que era lote
+metade. E
+~21 s de amostragem na porta de imagem em 25 passos. A 512×768 a animação também
+cabe, mas custa 231,4 s e é retrato 2:3: o corte para 9:16 perde 16% da largura,
+contra 1,5% de 384×672.
+
+**Condicionamento entre cenas** (`ancora` em `gerar_quadros`, `FORCA_CONDICIONAMENTO`): no
+modo `video`, a cena 1 nasce do texto e cada cena seguinte nasce do clipe que a anterior
+entregou. O `AnimateDiffImg2VideoPipeline` que a ideia pedia não existe no diffusers 0.31.0;
+o que existe é o `AnimateDiffVideoToVideoPipeline`, que codifica os quadros no latente,
+embaralha até o timestep `passos × força` e re-denoiseia do ponto — SDEdit. Por isso a âncora
+aceita imagem PIL, caminho de PNG, lista de frames ou o MP4 da cena: no MP4 ela entra pela
+cauda (`quadros_da_cauda`, FFmpeg `-sseof` + `-fps_mode passthrough` — o `-vsync` foi removido
+no FFmpeg 9), e não por um frame só. O frame único repetido nos 16 lugares foi medido no
+Lightning (DirectML, 2 passos efetivos) e é o estado "cena parada": a paleta segura (âncora→q1
+0,148 a escala 1,5) e o personagem balança em vez de fazer o gesto. No V3 sobre ROCm as duas
+formas empatam — cauda Δ 10,38 / âncora→q1 0,113 contra quadro único Δ 9,97 / 0,128 —, então a
+cauda é o que o engine manda (nunca perde para o frame), mas quem trava a pose é a `forca`, não
+o formato da âncora. A curva medida (Δ / âncora→q1, mesma semente) é 0,60/1,0 → 6,73/0,098,
+0,60/1,5 → 10,38/0,113, 0,75/1,5 → 12,73/0,179, 0,90/1,5 → 15,71/0,290 e sem âncora 21,77/0,385:
+o condicionamento compra identidade devolvendo movimento, por isso o padrão é
+`FORCA_CONDICIONAMENTO` 0,75 com `ESCALA_CONDICIONAMENTO` 1,2. A escala é o teto duro do fundo,
+não do número: medida na mesma âncora do short de 2026-12-24, 1,5 deu Δ 14,45 com a parede
+estourada em cacos em todo quadro depois da âncora e 1,2 deu Δ 9,82 com o muro inteiro, enquanto a
+`DERIVA_MAXIMA` marcava 0,038 no caso quebrado — a mesma cegueira do grão de escala 2,0. A força
+não move esse agulheiro (0,60/1,5 → Δ 11,78 com o caco igual) e o prompt também não ("simple
+background" não salvou). O degrau acima de 0,75 é recusado porque a folha mostra outro
+personagem. Os dois canos não cabem na
+placa (~2,1 GB de pesos cada, 5,70 GB de pico na geração), então `_aposentar` desmonta o ramo não
+usado antes de montar o pedido — o preço é um remontar de ~20 s quando o pipeline alterna.
+
+**Still forte → SVD** (`movimento="svd"`, `_quadros_svd`): o outro caminho não é um ajuste do
+AnimateDiff, é outro modelo, e ele existe porque a conta do AnimateDiff foi fechada por medida. O
+Δ uniforme fatiando o quadro em faixas — cabeça 8,5 / tronco 9,2 / pernas 9,5 na cena 1 do short de
+2026-12-24 — é fervura de textura sobre uma pose só, não articulação; e o MESMO `toonyou_beta6` sem
+condicionamento de vídeo (25 passos, guia 8, semente 4242, 1024×576) entregou quatro personagens
+num cenário com balcão, prateleira e navalha em 48 s com pico de 5,40 GB. Logo, o `still` nasce de
+um `StableDiffusionPipeline` puro (`_cano_still`) e o movimento nasce do `StableVideoDiffusionPipeline`
+(`_cano_svd`, `variant="fp16"` — os blobs fp32 do repo são o dobro do peso e não caberiam). A
+`ancora` muda de papel aqui: não é material de vídeo-para-vídeo, é a **imagem de partida** do still
+com `strength=forca`, que é SDEdit numa imagem só — o texugo se repete sem arrastar a fervura do
+clipe anterior. A janela é outra por natureza: 25 quadros em 576×1024, que é o 9:16 exato, contra os
+16 quadros em 384×672 do módulo. O cano do SVD não tem `guidance_scale` (a conta dele é
+`min_guidance_scale`/`max_guidance_scale`) e o `decode_chunk_size` de 4 existe porque o VAE come os
+25 quadros inteiros. `svd` **nunca sai do `auto`** — trocar de família de modelo tem que ser pedido —
+e recusa o DirectML na mensagem, porque o UNet3D manda um tensor de 5 dimensões que aquele backend
+não executa. O preço medido em 2026-12-24: 7 min 56 s de sintonização do MIOpen no passo 0 e
+**20,75–22,93 s por passo** no regime quente — 16 min 23 s os 25 passos de uma cena, sendo 8 min 27 s
+depois da sintonização, o que dá ~1 h 48 min para um short de 12 cenas — com **pico de 12,07 GB** nos
+16 GB da placa. O resultado, na mesma semente 4242 do still, medido na folha de 25 quadros: Δ médio **24,47** (min 22,81 / max 25,35)
+e faixas **topo 16,6 / meio 31,8 / base 25,0**. É o oposto do Δ uniforme do módulo: o tronco se move
+mais que a cabeça e mais que as pernas, que é o que articulação faz, e os quatro personagens continuam
+quatro do primeiro ao último quadro com o balcão no lugar. O que a folha também mostra é o limite:
+o enquadramento abre um pouco no quadro 21, e nenhuma das réguas de `qualidade_visual.py` vê
+personagem — quem confirma a composição são os quadros olhados. O still e o SVD se aposentam um ao
+outro na mesma lógica dos dois canos de cima: 2,1 GB + 9,3 GB de pesos residentes não deixam espaço
+para o decoder.
+
+A placa é uma Radeon RX 9060 XT de 16 GB — o campo `AdapterRAM` do WMI reporta
+4 293 918 720 porque é de 32 bits, truncado, e não é a VRAM. O gargalo não é o
+tamanho da placa, é a conta de memória do DirectML: blocos de até 12 GB foram
+alocados num processo ocioso (13 GB recusado), mas cada atenção do UNet pede um
+bloco só de `(quadros·cabeças, seq, seq)`, e o `upcast_attention` que é o padrão do
+SD1.5 faz essa matriz em fp32. `UNetMotionModel` não implementa
+`set_attention_slice`, então o `pipe.enable_attention_slicing()` da pipeline não
+instala nada: a 384×672×16 a alocação recusada foi exatamente 4 161 798 144 bytes,
+a matriz inteira. `_cano_animacao` resolve os dois pontos à mão — desliga
+`upcast_attention`/`upcast_softmax` e chama `Attention.set_attention_slice(8)` em
+cada um dos 74 módulos de atenção, o que instala o processador que divide a matriz
+(~300 MB por bloco). Na porta de imagem, o decoder inteiro do VAE pede ~1 GB
+contíguo e o DirectML recusa, então o tiling fica ligado com
+`tile_overlap_factor = 0.5`, porque o overlap padrão de 0.25 deixava uma faixa
+horizontal na imagem. A primeira execução baixa o SD1.5 (~2 GB) e o módulo de
+movimento; com os pesos em disco, montar o cano de animação leva de 12 a 20 s.
+
+O que a animação não é: não há keyframe, nem auto-reframe, nem modelo de vídeo
+texto-para-vídeo. A janela é a nativa do módulo — 16 quadros, 1,33 s de tela a
+12 fps — e `montar_clipe_de_quadros` a repete em ciclo ida-e-volta até cobrir a
+fala, então uma cena de 5 s mostra o mesmo movimento duas vezes. Ampliar a janela
+não é questão de memória: 24 e 32 quadros rodam nesta GPU (233,0 s e 192,4 s) e a
+imagem se desfaz depois do primeiro bloco — a diferença entre quadros vizinhos, que
+é 11,5–46,1 em 0–255 com 16, vira 56,5–103,0 com 24. A nitidez é a do SD1.5
+ampliado para 1080×1920.

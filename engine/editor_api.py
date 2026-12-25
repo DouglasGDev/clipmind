@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+import uuid
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 from urllib.parse import quote
@@ -23,6 +25,7 @@ from engine import ai_provedores
 from engine import editor_analysis
 from engine import editor_skills
 from engine import llm
+from engine import pipeline as pl
 from engine import timeline_agent
 from engine.editor_project import (
     ProjectError,
@@ -567,3 +570,147 @@ async def latest_preview(project_id: str):
                 "download_url": f"/download/{quote(job['output_name'])}",
             }
     return {"job": None}
+
+
+# ------------------------------------------------------------ criar do zero
+
+# As gerações vivem só na memória do processo: o arquivo é o project.json que o
+# pipeline escreve, e o histórico de progresso não precisa sobreviver ao restart.
+_GERACOES: dict[str, dict] = {}
+_GERACAO_TAREFAS: set[asyncio.Task] = set()
+_GERACOES_MAX = 20
+_GERACAO_CAMPOS = {"roteiro", "prompt", "segundos", "formato", "voz", "tema", "modelo", "render", "visual"}
+
+
+def _gerar_job(job_id: str) -> dict:
+    job = _GERACOES.get(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Geração não encontrada; o histórico de gerações vive na memória do processo",
+        )
+    return job
+
+
+def _registrar_geracao(job: dict) -> None:
+    _GERACOES[job["id"]] = job
+    while len(_GERACOES) > _GERACOES_MAX:
+        _GERACOES.pop(next(iter(_GERACOES)), None)
+
+
+async def _rodar_geracao(job: dict, **opcoes) -> None:
+    def ouvir(texto: str) -> None:
+        job["progresso"].append(texto)
+
+    pl.definir_ouvinte(ouvir)
+    try:
+        resumo = await asyncio.to_thread(pl.executar, store=STORE, **opcoes)
+    except pl.PipelineError as e:
+        job.update(status="error", erro=str(e))
+    except Exception as e:
+        job.update(status="error", erro=f"{type(e).__name__}: {e}")
+    else:
+        job.update(status="done", resumo=resumo, projeto_id=resumo["projeto_id"], saida=resumo["saida"])
+    finally:
+        pl.definir_ouvinte(None)
+    await _emit({
+        "type": "editor_geracao",
+        "job_id": job["id"],
+        "status": job["status"],
+        "project_id": job["projeto_id"],
+        "saida": job["saida"],
+        "erro": job["erro"],
+    })
+
+
+@router.post("/api/editor/gerar")
+async def gerar_video(request: Request):
+    """
+    Roteiro pronto do criador (ou só a ideia) → MP4 entregue, em segundo plano.
+
+    Não passa pelo MANAGER: o pipeline cria o projeto do zero — fala Piper,
+    legenda por palavra, composição no Remotion e loudness de entrega. As linhas
+    de progresso são as que o próprio pipeline imprime; nada é estimado.
+    """
+    body = await _corpo(request)
+    inesperados = set(body) - _GERACAO_CAMPOS
+    if inesperados:
+        raise HTTPException(
+            status_code=400, detail=f"Campos desconhecidos: {', '.join(sorted(inesperados))}"
+        )
+    roteiro = str(body.get("roteiro") or "")
+    prompt = str(body.get("prompt") or "")
+    if not roteiro.strip() and not prompt.strip():
+        raise HTTPException(
+            status_code=400, detail="Escreva o roteiro do vídeo ou, pelo menos, a ideia"
+        )
+    formato = str(body.get("formato") or "shorts")
+    if formato != "shorts":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "O pipeline cria 1080x1920 a 30 fps, então só o preset `shorts` cabe; "
+                "youtube-1080, youtube-1440 e youtube-4k recusam esse documento no render."
+            ),
+        )
+    bruto_segundos = body.get("segundos")
+    try:
+        segundos = 40.0 if bruto_segundos in (None, "") else float(bruto_segundos)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="`segundos` precisa ser um número") from None
+    if not 1.0 <= segundos <= 300.0:
+        raise HTTPException(status_code=400, detail="`segundos` precisa estar entre 1 e 300")
+    visual = str(body.get("visual") or "")
+    if visual and visual not in pl.GERADORES_VISUAL:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "`visual` aceita "
+                + " ou ".join(f"`{modo}`" for modo in pl.GERADORES_VISUAL)
+                + " — `video` anima a cena, `imagem` é o push-in — ou vazio, que deixa "
+                "o fundo na paleta de catálogo"
+            ),
+        )
+
+    job = {
+        "id": f"g_{uuid.uuid4().hex[:10]}",
+        "status": "running",
+        "origem": "roteiro" if roteiro.strip() else "ideia",
+        "segundos": segundos,
+        "formato": formato,
+        "progresso": [],
+        "erro": "",
+        "projeto_id": None,
+        "saida": None,
+        "resumo": None,
+        "criado_em": time.time(),
+    }
+    _registrar_geracao(job)
+    tarefa = asyncio.create_task(_rodar_geracao(
+        job,
+        prompt=prompt,
+        roteiro_texto=roteiro,
+        segundos=segundos,
+        formato=formato,
+        voz=str(body.get("voz") or pl.VOZ_PADRAO),
+        tema=str(body.get("tema") or ""),
+        modelo=str(body.get("modelo") or ""),
+        render=bool(body.get("render", True)),
+        visual=visual,
+    ))
+    _GERACAO_TAREFAS.add(tarefa)
+    tarefa.add_done_callback(_GERACAO_TAREFAS.discard)
+    await _emit({"type": "editor_geracao", "job_id": job["id"], "status": "running",
+                 "project_id": None, "saida": None, "erro": ""})
+    return {"job": job}
+
+
+@router.get("/api/editor/geracoes")
+async def list_geracoes():
+    """As gerações do processo, da mais recente para a mais velha."""
+    return {"jobs": list(reversed(list(_GERACOES.values())))}
+
+
+@router.get("/api/editor/geracoes/{job_id}")
+async def get_geracao(job_id: str):
+    return {"job": _gerar_job(job_id)}
