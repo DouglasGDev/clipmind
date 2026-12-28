@@ -47,6 +47,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import sys
 import wave
 from pathlib import Path
@@ -937,6 +938,51 @@ def _nome_saida(titulo: str, formato: str) -> str:
     return re.sub(r"[^\w-]+", "-", titulo, flags=re.ASCII) + f"_{formato}.mp4"
 
 
+TENTATIVAS_DE_RENDER = 3
+
+
+def _rodar_render(args: list[str], espera: float = 10.0) -> subprocess.CompletedProcess:
+    """
+    O render do Remotion, repetido se cair.
+
+    Ele já caiu por a rede do Windows mudar no meio e ao abrir o navegador, sem nada errado
+    no projeto: depois de horas gerando os planos, vale tentar de novo.
+    """
+    for tentativa in range(1, TENTATIVAS_DE_RENDER + 1):
+        processo = subprocess.run(args, cwd=str(RAIZ))
+        if processo.returncode == 0 or tentativa == TENTATIVAS_DE_RENDER:
+            break
+        _progresso(
+            f"o render caiu (código {processo.returncode}); "
+            f"tentativa {tentativa + 1} de {TENTATIVAS_DE_RENDER}"
+        )
+        time.sleep(espera)
+    return processo
+
+
+def _publicar(novo: Path, destino: Path, tentativas: int = 6, espera: float = 2.0) -> Path:
+    """
+    Põe o vídeo novo no lugar do anterior e devolve onde ele ficou.
+
+    No Windows não dá para substituir um arquivo aberto, e basta o episódio anterior
+    estar no player para isso acontecer. Nesse caso o novo sai com outro nome, em vez
+    de se perder depois de horas de produção.
+    """
+    for tentativa in range(tentativas):
+        try:
+            os.replace(novo, destino)
+            return destino
+        except PermissionError:
+            if tentativa + 1 < tentativas:
+                time.sleep(espera)
+    numero = 2
+    while (alternativo := destino.with_name(f"{destino.stem}_v{numero}{destino.suffix}")).exists():
+        numero += 1
+    os.replace(novo, alternativo)
+    _progresso(f"{destino.name} está aberto em um player; o vídeo novo ficou em {alternativo.name}")
+    return alternativo
+
+
 def renderizar(
     project_json: Path,
     formato: str = "shorts",
@@ -958,9 +1004,11 @@ def renderizar(
     if saida is None:
         titulo = json.loads(project_json.read_text(encoding="utf-8")).get("name", "")
         saida = RAIZ / "output" / _nome_saida(str(titulo), formato)
+    destino, saida = saida, saida.with_name(f"{saida.stem}.novo{saida.suffix}")
+    saida.unlink(missing_ok=True)
     args = [npm, "run", "render:project", "--", str(project_json), "--format", formato, str(saida)]
-    _progresso(f"render {formato} -> {saida.name}")
-    processo = subprocess.run(args, cwd=str(RAIZ))
+    _progresso(f"render {formato} -> {destino.name}")
+    processo = _rodar_render(args)
     if processo.returncode != 0:
         raise PipelineError(
             f"O render do núcleo Remotion falhou (código {processo.returncode}). "
@@ -982,12 +1030,13 @@ def renderizar(
         try:
             entrega = delivery.normalizar(saida)
         except delivery.EntregaError as e:
+            _publicar(saida, destino)
             raise PipelineError(f"Render pronto, mas a entrega falhou: {e}") from None
         _progresso(
             f"{entrega['antes']['lufs']:.1f} -> {entrega['depois']['lufs']:.1f} LUFS, "
             f"true peak {entrega['depois']['true_peak_dbtp']:.1f} dBTP"
         )
-    return saida
+    return _publicar(saida, destino)
 
 
 # ---------------------------------------------------------------------- CLI

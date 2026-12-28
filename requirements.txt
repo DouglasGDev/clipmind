@@ -10,3 +10,7 @@ mcp>=1.29.0
 # TTS do pipeline prompt → Short. O motor é opcional: sem ele o render das
 # faixas continua funcionando, e engine.pipeline avisa o que instalar.
 piper-tts>=1.9.0
+# Pausas das falas (engine/vozes.py)
+numpy>=1.24
+# Capa do episódio para postar (engine/capa.py)
+pillow>=10.0

@@ -165,3 +165,133 @@ def test_sotaque_vai_para_o_roteiro_e_para_a_voz_criada(fingidas, monkeypatch):
     assert "carioca" in fingidas[0][1][0]["descricao"]
     with pytest.raises(vozes.VozError, match="não existe"):
         serie.ajustar(sotaque="lisboeta")
+
+
+def test_pausas_ficam_do_mesmo_tamanho_e_a_legenda_acompanha(tmp_path):
+    wav = tmp_path / "fala.wav"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+         "sine=frequency=220:sample_rate=24000:duration=0.5", "-filter_complex",
+         "[0]asplit[a][b];[a]adelay=600:all=1,apad=pad_dur=0.8[x];[b]apad=pad_dur=0.6[y];"
+         "[x][y]concat=n=2:v=0:a=1", "-c:a", "pcm_s16le", str(wav)],
+        check=True,
+    )
+    palavras = [{"texto": "um", "inicio": 0.6, "fim": 1.1},
+                {"texto": "dois", "inicio": 1.9, "fim": 2.4}]
+
+    novas = vozes.acertar_pausas(wav, palavras)
+
+    with wave.open(str(wav), "rb") as audio:
+        duracao = audio.getnframes() / audio.getframerate()
+    ponta, dentro = vozes.PONTA_INICIO, vozes.PAUSA_DENTRO
+    assert duracao == pytest.approx(ponta + 0.5 + dentro + 0.5 + vozes.PONTA_FIM, abs=0.03)
+    assert novas[0]["inicio"] == pytest.approx(ponta, abs=0.03)
+    assert novas[1]["inicio"] == pytest.approx(ponta + 0.5 + dentro, abs=0.03)
+    assert vozes.acertar_pausas(wav, novas) == novas  # passar de novo não muda nada
+
+
+def test_frases_saem_corridas_e_a_legenda_fica_como_foi_escrita(tmp_path, monkeypatch):
+    falado = []
+
+    def piper(texto, destino, voz="", ritmo=1.0):
+        falado.append(texto)
+        _tom(Path(destino))
+        return {"palavras": [{"texto": p, "inicio": 0.6, "fim": 0.9} for p in texto.split()]}
+
+    monkeypatch.setattr(vozes.pl, "sintetizar", piper)
+    escrito = "Tá fechado, ó! Mas entra... Que foi? Nada."
+
+    pronta = vozes.sintetizar(escrito, tmp_path / "f.wav", voz="piper:pt_BR-jeff-medium")
+
+    assert falado == ["Tá fechado, ó, Mas entra, Que foi? Nada."]
+    assert " ".join(p["texto"] for p in pronta["palavras"]) == escrito
+
+
+def test_elenco_grande_repete_voz_brasileira_em_vez_de_soar_a_portugal(monkeypatch):
+    instaladas = [{"id": "piper:pt_BR-helena-medium", "genero": "f"},
+                  {"id": "piper:pt_BR-cadu-medium", "genero": "m"},
+                  {"id": "piper:pt_BR-jeff-medium", "genero": "m"},
+                  {"id": "kokoro:pm_alex", "genero": "m"},
+                  {"id": "kokoro:pf_dora", "genero": "f"}]
+    monkeypatch.setattr(vozes, "catalogo", lambda: instaladas)
+    usadas: list[tuple[str, float]] = []
+    for genero in ("f", "f", "f", "m", "m", "m", "m"):
+        usadas.append(vozes.sortear(usadas, genero))
+
+    assert all(voz.startswith("piper:") for voz, _ in usadas)
+    assert len(set(usadas)) == len(usadas)  # ninguém soa igual a ninguém
+
+
+def test_ponto_entre_sons_iguais_continua_sendo_pausa():
+    assert vozes._corrido("Roxa a senhora já é. É o xale.") == "Roxa a senhora já é. É o xale."
+    assert vozes._corrido("Tá bom. E o que é?") == "Tá bom, E o que é?"
+    emendada = {"texto": "Já é. É.", "voz": "piper:pt_BR-jeff-medium"}
+    assert vozes._tem_fusao(emendada["texto"]) and not vozes._tem_fusao("Que foi? Nada. Vem.")
+
+
+@pytest.fixture
+def natural(tmp_path, monkeypatch):
+    """Um Chatterbox fingido: grava um tom por fala e anota cada carregamento do modelo."""
+    monkeypatch.setattr(vozes, "chatterbox_instalado", lambda: True)
+    vozes.dir_criadas().mkdir(parents=True, exist_ok=True)
+    _tom(vozes.dir_criadas() / "cb-barbearia-texugo.wav", 4.0)
+    (vozes.dir_criadas() / "cb-barbearia-texugo.json").write_text(
+        '{"descricao": "gravação enviada", "genero": "m"}', encoding="utf-8")
+    idas: list[list[dict]] = []
+
+    def rodar(python, worker, corpo, nome, avisar=lambda _t: None, extra=None):
+        idas.append(corpo["itens"])
+        for item in corpo["itens"]:
+            _tom(Path(item["saida"]))
+
+    monkeypatch.setattr(vozes, "_rodar_motor", rodar)
+    monkeypatch.setattr(vozes, "_nota", lambda audio, texto: 1.0)
+    return idas
+
+
+def test_voz_natural_entra_no_catalogo_e_nunca_e_sorteada(natural):
+    ids = [v["id"] for v in vozes.catalogo()]
+
+    assert "cb:barbearia-texugo" in ids
+    assert not any(i.startswith("qwen:cb-") for i in ids)  # a gravação não vira voz do Qwen
+    for genero in ("m", "f", "m"):
+        assert not vozes.sortear([], genero)[0].startswith("cb:")
+
+
+def test_falas_naturais_carregam_o_modelo_uma_vez(natural, tmp_path):
+    pedidos = [{"texto": t, "destino": tmp_path / f"{i}.wav", "voz": "cb:barbearia-texugo"}
+               for i, t in enumerate(("Tá fechado, ó!", "Mas entra aí."))]
+
+    prontas = vozes.sintetizar_lote(pedidos)
+
+    assert len(natural) == 1 and len(natural[0]) == 2
+    assert all(p["duracao"] > 0 and p["palavras"] for p in prontas)
+    assert natural[0][0]["referencia"].endswith("cb-barbearia-texugo.wav")
+
+
+def test_fala_natural_torta_e_gerada_de_novo_e_fica_a_melhor(natural, tmp_path, monkeypatch):
+    notas = iter((0.2, 0.95, 0.92))
+    monkeypatch.setattr(vozes, "_nota", lambda audio, texto: next(notas))
+    pedidos = [{"texto": "Primeira fala.", "destino": tmp_path / "a.wav", "voz": "cb:barbearia-texugo"},
+               {"texto": "Segunda fala.", "destino": tmp_path / "b.wav", "voz": "cb:barbearia-texugo"}]
+
+    vozes.sintetizar_lote(pedidos)
+
+    assert [len(ida) for ida in natural] == [2, 1]  # só a que saiu torta volta à placa
+    assert natural[1][0]["texto"] == "Primeira fala."
+    assert natural[1][0]["semente"] != natural[0][0]["semente"]
+    assert (tmp_path / "a.wav").is_file() and (tmp_path / "b.wav").is_file()
+
+
+def test_o_transcritor_formal_nao_reprova_a_fala_coloquial():
+    assert vozes._parecida("Peraí, tô só varrendo. Tá?", "Espera aí, estou só varrendo, está?") > 0.95
+    assert vozes._parecida("Não falei que era rapidinho?", "O gato subiu no telhado azul.") < 0.5
+
+
+def test_gravacao_enviada_prefere_a_voz_natural(natural, tmp_path, monkeypatch):
+    monkeypatch.setattr(vozes, "transcrever", lambda wav: "Uai, sô, que trem bão.")
+    _tom(tmp_path / "envio.wav", 5.0)
+
+    assert vozes.gravar_voz("barbearia-coruja", (tmp_path / "envio.wav").read_bytes(), "f") == \
+        "cb:barbearia-coruja"
+    assert (vozes.dir_criadas() / "cb-barbearia-coruja.wav").is_file()

@@ -1,0 +1,250 @@
+[
+ {
+  "pasta": "diffusion_models",
+  "repo": "black-forest-labs/FLUX.2-klein-4b-fp8",
+  "caminho": "flux-2-klein-4b-fp8.safetensors",
+  "bytes": 4070624520,
+  "sha256": "97ed34fe0567e436200f2faee3939b88f2b5d99f8af2a4dc16532c4245c0ccb6",
+  "grupo": "imagem"
+ },
+ {
+  "pasta": "text_encoders",
+  "repo": "Comfy-Org/flux2-klein-4B",
+  "caminho": "split_files/text_encoders/qwen_3_4b_fp4_flux2.safetensors",
+  "bytes": 3848213998,
+  "sha256": "3eab03a77adb0ee5304a4e677d5c10ac22f9049c1d7c894adca4f8bb39206ca8",
+  "grupo": "imagem"
+ },
+ {
+  "pasta": "vae",
+  "repo": "Comfy-Org/flux2-klein-4B",
+  "caminho": "split_files/vae/flux2-vae.safetensors",
+  "bytes": 336211292,
+  "sha256": "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3",
+  "grupo": "imagem"
+ },
+ {
+  "pasta": "text_encoders",
+  "repo": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+  "caminho": "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+  "bytes": 6735906897,
+  "sha256": "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68",
+  "grupo": "texto"
+ },
+ {
+  "pasta": "vae",
+  "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+  "caminho": "split_files/vae/wan_2.1_vae.safetensors",
+  "bytes": 253815318,
+  "sha256": "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b",
+  "grupo": "vae-21"
+ },
+ {
+  "pasta": "loras",
+  "repo": "Kijai/WanVideo_comfy",
+  "caminho": "LoRAs/Wan22-Turbo/Wan22_TI2V_5B_Turbo_lora_rank_adaptive_quantile_0.15_fp16.safetensors",
+  "bytes": 198043768,
+  "sha256": "adc8416321febfe4edd9b379de0c5e96f98d8dac5fff57e4e5f2a6ec5824399b",
+  "grupo": "movimento-leve"
+ },
+ {
+  "pasta": "diffusion_models",
+  "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+  "caminho": "split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors",
+  "bytes": 9999658848,
+  "sha256": "456f901338bd9eadbded3828b819109a9b68e8a525ca5cf8d0049a69fcfeca1e",
+  "grupo": "movimento-leve"
+ },
+ {
+  "pasta": "vae",
+  "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+  "caminho": "split_files/vae/wan2.2_vae.safetensors",
+  "bytes": 1409400960,
+  "sha256": "e40321bd36b9709991dae2530eb4ac303dd168276980d3e9bc4b6e2b75fed156",
+  "grupo": "movimento-leve"
+ },
+ {
+  "pasta": "audio_encoders",
+  "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+  "caminho": "split_files/audio_encoders/wav2vec2_large_english_fp16.safetensors",
+  "bytes": 630997322,
+  "sha256": "f0017a43ea57ef6b3d4866be607844bbd8cada6d30966f7d70044ed0d63d3f9e",
+  "grupo": "movimento"
+ },
+ {
+  "pasta": "diffusion_models",
+  "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+  "caminho": "split_files/diffusion_models/wan2.2_s2v_14B_fp8_scaled.safetensors",
+  "bytes": 16394832474,
+  "sha256": "140e75af5534ac3d91e710d9df756f7032addd64b341ba2c1c70e3e6da9aa216",
+  "grupo": "movimento"
+ },
+ {
+  "pasta": "loras",
+  "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+  "caminho": "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+  "bytes": 1226977424,
+  "sha256": "698321cb86bd30c4af06c9b84e656a1048c8cb54e06d50694536fb5de37fde41",
+  "grupo": "movimento"
+ },
+ {
+  "pasta": "diffusion_models",
+  "repo": "Kijai/WanVideo_comfy_fp8_scaled",
+  "caminho": "I2V/Wan2_1-I2V-14B-480p_fp8_e4m3fn_scaled_KJ.safetensors",
+  "bytes": 16643349018,
+  "sha256": "2ff922282cd84589702e6e8c26e083d1160bfc2b217dd44e1ae2688441dc495d",
+  "grupo": "fala"
+ },
+ {
+  "pasta": "loras",
+  "repo": "Kijai/WanVideo_comfy",
+  "caminho": "Lightx2v/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors",
+  "bytes": 738005744,
+  "sha256": "85c4a61c30e0497aa44b91d93a893b624708461a56fe5485183b28fa07e2dfb3",
+  "grupo": "fala"
+ },
+ {
+  "pasta": "clip_vision",
+  "repo": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+  "caminho": "split_files/clip_vision/clip_vision_h.safetensors",
+  "bytes": 1264219396,
+  "sha256": "64a7ef761bfccbadbaa3da77366aac4185a6c58fa5de5f589b42a65bcc21f161",
+  "grupo": "fala"
+ },
+ {
+  "pasta": "model_patches",
+  "repo": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+  "caminho": "split_files/model_patches/wan2.1_infiniteTalk_single_fp16.safetensors",
+  "bytes": 5125258232,
+  "sha256": "bf212c5c647eaf1c019b2158d2edf4a360d97e38b746c4bac994fee485e09fc3",
+  "grupo": "fala"
+ },
+ {
+  "pasta": "audio_encoders",
+  "repo": "Kijai/wav2vec2_safetensors",
+  "caminho": "wav2vec2-chinese-base_fp16.safetensors",
+  "bytes": 190115368,
+  "sha256": "000813e441020f18cff844c969d2d5d4adc2a5ce46b2db1f23950b05d88805b4",
+  "grupo": "fala"
+ },
+ {
+  "pasta": "checkpoints",
+  "repo": "Comfy-Org/stable-audio-3",
+  "caminho": "checkpoints/stable_audio_3_small_music.safetensors",
+  "bytes": 2270384940,
+  "sha256": "da85866b11b01d0694d990785f6abbd79c8064df1b0e6f8aea52935e0ef84b64",
+  "grupo": "som"
+ },
+ {
+  "pasta": "checkpoints",
+  "repo": "Comfy-Org/stable-audio-3",
+  "caminho": "checkpoints/stable_audio_3_small_sfx.safetensors",
+  "bytes": 2270384940,
+  "sha256": "ed9cf1b6172f1a8c2921a9560c21109ff3239524563ced9dce6dcdef41e2f515",
+  "grupo": "som"
+ },
+ {
+  "pasta": "text_encoders",
+  "repo": "Comfy-Org/stable-audio-3",
+  "caminho": "text_encoders/t5gemma_b_b_ul2.safetensors",
+  "bytes": 1187264003,
+  "sha256": "1e1eba25be8872edb0d3c6335c6658fd6388e7b14b60da6e454e404cfcd8150e",
+  "grupo": "som"
+ },
+ {
+  "pasta": "piper",
+  "repo": "rhasspy/piper-voices",
+  "caminho": "pt/pt_BR/cadu/medium/pt_BR-cadu-medium.onnx",
+  "bytes": 63221984,
+  "sha256": "d5a662e3f606d5a49dd29ba9ce90c304ae45dd9543f8b0c773bcb0de282499de",
+  "grupo": "vozes"
+ },
+ {
+  "pasta": "piper",
+  "repo": "rhasspy/piper-voices",
+  "caminho": "pt/pt_BR/cadu/medium/pt_BR-cadu-medium.onnx.json",
+  "bytes": 6256,
+  "sha256": "",
+  "grupo": "vozes"
+ },
+ {
+  "pasta": "piper",
+  "repo": "rhasspy/piper-voices",
+  "caminho": "pt/pt_BR/faber/medium/pt_BR-faber-medium.onnx",
+  "bytes": 63221984,
+  "sha256": "75e913eb463db0b6ac7ddf68d3e4c9ac19ace36dc3b710a81039b448352b8ffc",
+  "grupo": "vozes"
+ },
+ {
+  "pasta": "piper",
+  "repo": "rhasspy/piper-voices",
+  "caminho": "pt/pt_BR/faber/medium/pt_BR-faber-medium.onnx.json",
+  "bytes": 6257,
+  "sha256": "",
+  "grupo": "vozes"
+ },
+ {
+  "pasta": "piper",
+  "repo": "rhasspy/piper-voices",
+  "caminho": "pt/pt_BR/jeff/medium/pt_BR-jeff-medium.onnx",
+  "bytes": 63221984,
+  "sha256": "82ddcdb01a0342f078bd89ce2815eda27185818d15e15f06fb9a72ac3bce94e1",
+  "grupo": "vozes"
+ },
+ {
+  "pasta": "piper",
+  "repo": "rhasspy/piper-voices",
+  "caminho": "pt/pt_BR/jeff/medium/pt_BR-jeff-medium.onnx.json",
+  "bytes": 6256,
+  "sha256": "",
+  "grupo": "vozes"
+ },
+ {
+  "pasta": "piper",
+  "repo": "brunodbarros/piper-tts-pt_BR-helena-medium",
+  "caminho": "pt_BR-helena-medium.onnx",
+  "bytes": 63516051,
+  "sha256": "4b0c1da4abe96fdecbf3c581d4f14d6411fdc0600838b824453680387b36a5e4",
+  "grupo": "vozes"
+ },
+ {
+  "pasta": "piper",
+  "repo": "brunodbarros/piper-tts-pt_BR-helena-medium",
+  "caminho": "pt_BR-helena-medium.onnx.json",
+  "bytes": 5952,
+  "sha256": "",
+  "grupo": "vozes"
+ },
+ {
+  "pasta": "chatterbox-ptbr",
+  "repo": "ResembleAI/Chatterbox-Multilingual-pt-br",
+  "caminho": "t3_pt_br.safetensors",
+  "bytes": 2143990296,
+  "sha256": "074aaf65255eb9cb960288f7cc72e09d3b5008f6e0b14868c0d4e5b0bd7cbb6c",
+  "grupo": "voz-natural"
+ },
+ {
+  "pasta": "chatterbox-ptbr",
+  "repo": "ResembleAI/Chatterbox-Multilingual-pt-br",
+  "caminho": "s3gen_v3.safetensors",
+  "bytes": 1056381804,
+  "sha256": "4a46190f3dccc2230fbb3488a930bccc925862ee68f2662433dfcfe93ce6c2cb",
+  "grupo": "voz-natural"
+ },
+ {
+  "pasta": "chatterbox-ptbr",
+  "repo": "ResembleAI/chatterbox",
+  "caminho": "ve.safetensors",
+  "bytes": 5695784,
+  "sha256": "f0921cab452fa278bc25cd23ffd59d36f816d7dc5181dd1bef9751a7fb61f63c",
+  "grupo": "voz-natural"
+ },
+ {
+  "pasta": "chatterbox-ptbr",
+  "repo": "ResembleAI/Chatterbox-Multilingual-pt-br",
+  "caminho": "grapheme_mtl_merged_expanded_v1.json",
+  "bytes": 69989,
+  "sha256": "",
+  "grupo": "voz-natural"
+ }
+]

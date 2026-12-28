@@ -9,26 +9,30 @@
     <link rel="stylesheet" href="/static/tema.css">
 </head>
 <body>
-    <header class="topbar">
-        <div class="brand">
-            <span class="brand-mark" data-ic="logo"></span>
-            <div>
-                <h1>ClipMind</h1>
-                <p>Editor de vídeo com IA local</p>
-            </div>
-        </div>
+    <header class="nav">
+        <a class="marca" href="/"><span data-ic="logo"></span>ClipMind</a>
         <nav class="nav-links">
             <a href="/">Início</a>
             <a href="/series">Séries</a>
             <a href="/editor">Editor</a>
             <a href="/ferramentas" class="ativo">Ferramentas</a>
         </nav>
-
-        <div class="topbar-actions">
+        <div class="nav-status">
             <button id="agent-status" class="status" type="button">Verificando IA...</button>
-            <button id="btn-new-chat" class="btn btn-ghost" type="button">Nova conversa</button>
         </div>
     </header>
+
+    <div class="pagina">
+        <section class="faixa">
+            <div>
+                <h1>Ferramentas</h1>
+                <p>Corte, converta e finalize qualquer vídeo no seu PC.</p>
+            </div>
+            <div class="acoes">
+                <button id="btn-new-chat" class="btn btn-ghost" type="button">Nova conversa</button>
+            </div>
+        </section>
+    </div>
 
     <main class="layout">
         <section class="column column-video">

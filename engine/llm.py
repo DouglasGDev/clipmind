@@ -27,8 +27,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from engine import ai_provedores
@@ -38,6 +40,7 @@ logger = logging.getLogger("clipmind.llm")
 
 # O roster é um pedido pequeno: não deve esperar o timeout de geração (27B na
 # VRAM leva minutos), senão `--usar` e a UI travam numa lista de modelos.
+PRAZO_LOCAL = 2700.0
 _TIMEOUT_ROSTER = float(os.getenv("CLIPMIND_LLM_LIST_TIMEOUT", "15"))
 
 
@@ -415,9 +418,36 @@ def _argv_do_cli(p: Provedor, prompt: str, modelo: str) -> list[str]:
     return argv
 
 
+def na_maquina(p: Optional[Provedor] = None) -> bool:
+    """O modelo roda neste PC (e disputa a placa com o vídeo) ou na nuvem?"""
+    prov = provedor(p)
+    return prov.id.startswith("lmstudio") or prov.id == "ollama"
+
+
+def _pelo_opencode(p: Provedor, prompt: str, modelo: str, prazo: float) -> str:
+    """
+    O OpenCode recebe o pedido como anexo: pela linha de comando ele estouraria o limite do
+    `opencode.cmd` no Windows. Roda numa pasta vazia e no modo de planejamento, para um
+    pedido de texto nunca editar arquivo deste projeto.
+    """
+    with tempfile.TemporaryDirectory(prefix="clipmind-ia-") as pasta:
+        pedido = Path(pasta) / "pedido.md"
+        pedido.write_text(prompt, encoding="utf-8")
+        argv = [
+            *p.comando,
+            "Siga as instruções do arquivo anexado. Responda só com o que ele pede, sem usar ferramentas.",
+            "--pure", "--agent", "plan", "--dir", pasta, *(["-m", modelo] if modelo else []),
+            "-f", str(pedido),
+        ]
+        return _executar(argv, prazo)
+
+
 def _texto_do_cli(p: Provedor, prompt: str, modelo: str) -> str:
     """Pede texto a uma CLI de IA e descarta a decoração de terminal da saída."""
-    saida = _executar(_argv_do_cli(p, prompt, modelo), p.timeout)
+    # um modelo local grande escreve devagar: um episódio inteiro passa de 15 minutos
+    prazo = max(p.timeout, PRAZO_LOCAL) if p.id.startswith("lmstudio") else p.timeout
+    saida = (_pelo_opencode(p, prompt, modelo, prazo) if p.id == "opencode"
+             else _executar(_argv_do_cli(p, prompt, modelo), prazo))
     # O `lms chat` cola `\x1b[K\x1b[?25h` na frente da resposta, na MESMA linha: o
     # filtro de linha de baixo não alcança, e o parse de JSON morre no char 1.
     saida = _ANCSI.sub("", saida)
@@ -427,6 +457,8 @@ def _texto_do_cli(p: Provedor, prompt: str, modelo: str) -> str:
         and not _CARGA.match(linha)
     ]
     texto = "\n".join(linhas).strip()
+    if texto.startswith("Error:"):  # o OpenCode sai com sucesso mesmo quando a IA recusa
+        raise LlError(f"{p.comando[0]}: {texto[6:].strip()[:300]}")
     if not texto:
         raise LlError(f"{p.comando[0]} respondeu vazio.")
     return texto
@@ -503,6 +535,35 @@ def com_formato_garantido(p: Optional[Provedor] = None) -> Provedor:
     return dataclasses.replace(irmao, modelo=prov.modelo)
 
 
+def _carregar_na_medida(lms: str, modelo: str) -> None:
+    """
+    Carrega com contexto que comporta a memória da série (o padrão do LM Studio corta) e,
+    se o modelo for maior que a placa, divide com o processador: transbordando para a RAM
+    compartilhada, um 27B numa placa de 16 GB escrevia a 0,5 token/s; dividido, a 4,4.
+    """
+    from engine import instalar
+
+    placa = instalar.melhor_placa()
+    if not placa or not modelo:
+        return
+    try:
+        listados = json.loads(subprocess.run(
+            [lms, "ls", "--json"], capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60,
+        ).stdout)
+        tamanho = next(m["sizeBytes"] for m in listados if m.get("modelKey") == modelo) / 2**30
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, StopIteration):
+        return
+    cabe = tamanho * 1.35 <= placa.vram  # o contexto também mora na placa
+    fatia = "max" if cabe else f"{placa.vram * 0.6 / tamanho:.2f}"
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        subprocess.run(
+            [lms, "load", modelo, "--gpu", fatia, "--context-length", "16384" if cabe else "12288",
+             "--parallel", "1", "--ttl", "900", "-y"],
+            capture_output=True, timeout=600,
+        )
+
+
 @contextlib.contextmanager
 def sem_ocupar_a_placa(p: Optional[Provedor] = None) -> Iterator[None]:
     """
@@ -520,6 +581,8 @@ def sem_ocupar_a_placa(p: Optional[Provedor] = None) -> Iterator[None]:
                 errors="replace", timeout=60,
             )
             nosso = "No models are currently loaded" in estado.stdout + estado.stderr
+        if nosso:
+            _carregar_na_medida(lms, provedor(p).modelo)
     try:
         yield
     finally:

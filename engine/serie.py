@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -54,10 +55,11 @@ from typing import Any, Callable, Optional
 from engine import ai_provedores
 from engine import comfy
 from engine import editor_project as ep
-from engine import improviso
+from engine import capa
 from engine import llm
 from engine import pipeline as pl
 from engine import qualidade_visual as qv
+from engine import som
 from engine import traducao
 from engine import video_ia
 from engine import vozes
@@ -68,10 +70,19 @@ VERSAO = 1
 FPS = video_ia.FPS
 IDEIAS_POR_EPISODIO = 3
 SEGUNDOS_TITULO = 2.2
-PAUSA_FALA = 0.18
-FOLGA_CENA = 0.40
+PAUSA_FALA = 0.05
+FOLGA_CENA = 0.25
+ESPACO_MINIMO_GB = 5  # clipes, quadros e o MP4 de um episódio
+SEGUNDOS_POR_FALA = 2.5  # fala curta com a pausa: o tempo pedido vira esta conta
+# medido no episódio 1: 173 palavras, 54 s de voz e 57 s de vídeo
+PALAVRAS_POR_SEGUNDO_DE_FALA = 3.2
+PALAVRAS_POR_SEGUNDO_DE_VIDEO = 3.0  # contando as pausas entre as falas
 # Um plano novo quando quem fala muda e o atual já tem este tanto.
 NARRADOR = "narrador"
+PASTAS = {"personagem": "personagens", "cenario": "cenarios", "objeto": "objetos"}
+# Entra na descrição do cenário que tem música: o som precisa de onde sair
+RADIO_EM_CENA = "A small vintage wooden radio sits on a shelf, clearly visible."
+SEM_SOM = ("nenhum", "silencio", "desligado", "none", "silence", "off")
 CORES = ("#FFD60A", "#4CC9F0", "#FF70A6", "#80ED99", "#FF9F1C", "#C3A6FF")
 LADO_MAX_ARTE = 1536
 ARTE_MAX_BYTES = 25 * 1024 * 1024
@@ -99,7 +110,8 @@ ESTILOS = {
 ENTREGA = {
     "vertical": {
         "preset": "shorts", "limite": pl.LIMITE_SHORTS, "fonte": 72,
-        "margem": pl.LEGENDA_MARGIN_V, "titulo": (pl.TITULO_X, pl.TITULO_Y, pl.FONTE_TITULO),
+        # no topo da zona segura e menor: a 360 px e 88 px o título tampava os olhos na abertura
+        "margem": pl.LEGENDA_MARGIN_V, "titulo": (pl.TITULO_X, 290, 72),
     },
     "horizontal": {
         "preset": "youtube-1080", "limite": None, "fonte": 56,
@@ -164,8 +176,9 @@ class Serie:
             },
             "personagens": {},
             "cenarios": {},
+            "objetos": {},
         })
-        for sub in ("personagens", "cenarios", "episodios"):
+        for sub in ("personagens", "cenarios", "objetos", "episodios"):
             (pasta / sub).mkdir(parents=True, exist_ok=True)
         serie.salvar()
         return serie
@@ -183,6 +196,7 @@ class Serie:
             raise SerieError(f"{arquivo} não é um JSON válido: {e}") from None
         if dados.get("versao") != VERSAO:
             raise SerieError(f"{arquivo} é da versão {dados.get('versao')!r}; esperada {VERSAO}.")
+        dados.setdefault("objetos", {})  # série criada antes de existirem objetos
         return cls(pasta, dados)
 
     def salvar(self) -> None:
@@ -276,7 +290,7 @@ class Serie:
     # ------------------------------------------------------------- elenco
 
     def pasta_de(self, tipo: str, ident: str) -> Path:
-        return self.pasta / ("personagens" if tipo == "personagem" else "cenarios") / ident
+        return self.pasta / PASTAS[tipo] / ident
 
     def ficha(self, ident: str) -> Path:
         return self.pasta_de("personagem", ident) / "ficha.png"
@@ -285,15 +299,15 @@ class Serie:
         return self.pasta_de("cenario", ident) / "imagem.png"
 
     def referencia(self, tipo: str, ident: str) -> Path:
-        return self.ficha(ident) if tipo == "personagem" else self.imagem_cenario(ident)
+        return self.ficha(ident) if tipo == "personagem" else self.pasta_de(tipo, ident) / "imagem.png"
 
     def original(self, tipo: str, ident: str) -> Path:
         return self.pasta_de(tipo, ident) / "original.png"
 
     def _itens(self, tipo: str) -> dict:
-        if tipo not in ("personagem", "cenario"):
+        if tipo not in PASTAS:
             raise SerieError(f"Tipo desconhecido: {tipo!r}.")
-        return self.dados["personagens" if tipo == "personagem" else "cenarios"]
+        return self.dados[PASTAS[tipo]]
 
     def item(self, tipo: str, ident: str) -> dict:
         achado = self._itens(tipo).get(chave(ident))
@@ -348,7 +362,11 @@ class Serie:
         self.salvar()
         return pessoa
 
-    def adicionar_cenario(self, ident: str, descricao: str = "") -> dict:
+    def adicionar_cenario(
+        self, ident: str, descricao: str = "", *, ambiente: Optional[str] = None,
+        radio: Optional[str] = None,
+    ) -> dict:
+        """`ambiente` é como o lugar soa; `radio`, a música que toca ali (vazio: sem rádio)."""
         ident = chave(ident)
         anterior = self.dados["cenarios"].get(ident, {})
         descricao = " ".join((descricao or anterior.get("descricao", "")).split())
@@ -358,9 +376,39 @@ class Serie:
             "descricao": descricao,
             "semente": anterior.get("semente") or semente(self.dados["id"], "cenario", ident),
         }
+        for campo, valor in (("ambiente", ambiente), ("radio", radio)):
+            valor = anterior.get(campo, "") if valor is None else " ".join(valor.split())
+            if valor:
+                lugar[campo] = valor
+        if anterior.get("radio_na_arte") and lugar.get("radio"):
+            lugar["radio_na_arte"] = True
         self.dados["cenarios"][ident] = lugar
         self.salvar()
         return lugar
+
+    def adicionar_objeto(self, ident: str, descricao: str = "", *, nome: str = "") -> dict:
+        """Um objeto que volta igual e puxa a história: a tesoura da sorte, o troféu."""
+        ident = chave(ident)
+        anterior = self.dados["objetos"].get(ident, {})
+        descricao = " ".join((descricao or anterior.get("descricao", "")).split())
+        if not ident or not descricao:
+            raise SerieError("O objeto precisa de um nome e de uma descrição.")
+        peca = {
+            "nome": (nome or anterior.get("nome") or ident.replace("-", " ").title()).strip(),
+            "descricao": descricao,
+            "semente": anterior.get("semente") or semente(self.dados["id"], "objeto", ident),
+        }
+        self.dados["objetos"][ident] = peca
+        self.salvar()
+        return peca
+
+    def objeto_citado(self, nome: str) -> str:
+        """O id do objeto que o roteiro cita pelo id ou pelo nome; vazio se não existe."""
+        alvo = chave(nome)
+        for ident, peca in self.dados["objetos"].items():
+            if alvo in (ident, chave(peca["nome"])):
+                return ident
+        return ""
 
     def remover(self, tipo: str, ident: str) -> Path:
         """Tira da série e guarda a pasta na lixeira; nada é apagado."""
@@ -390,6 +438,7 @@ class Serie:
         converter_arte(conteudo, original)
         referencia = self.referencia(tipo, ident)
         shutil.copyfile(original, referencia)
+        self._sem_radio_na_arte(tipo, ident)
         return referencia
 
     def usar_original(self, tipo: str, ident: str) -> Path:
@@ -408,7 +457,8 @@ class Serie:
     ) -> Path:
         """
         Gera a referência de novo. `novo` desenha a partir da descrição, com outra semente;
-        `padronizar` redesenha a sua arte como ficha limpa de corpo inteiro.
+        `padronizar` redesenha a sua arte como ficha limpa de corpo inteiro; `radio` põe o
+        rádio no cenário que já existe, sem mudar o resto.
         """
         ident = chave(ident)
         dados = self.item(tipo, ident)
@@ -416,15 +466,19 @@ class Serie:
         if modo == "padronizar":
             if tipo != "personagem" or not self.original(tipo, ident).is_file():
                 raise SerieError("Padronizar precisa de um personagem com arte enviada.")
+        elif modo == "radio":
+            if tipo != "cenario" or not referencia.is_file():
+                raise SerieError("Só um cenário com imagem recebe o rádio.")
         elif modo != "novo":
-            raise SerieError(f"Modo desconhecido: {modo!r} (use novo ou padronizar).")
+            raise SerieError(f"Modo desconhecido: {modo!r} (use novo, padronizar ou radio).")
         comfy.subir(avisar)
         if referencia.is_file() or modo == "padronizar":
             dados["semente"] += 1
             self.salvar()
         estilo, cache = self.dados["estilo"], pasta_cache()
         temporario = referencia.with_name("nova.png")
-        descricao = traducao.para_ingles([dados["descricao"]], avisar)[0]
+        descricao = (traducao.personagem_para_ingles(dados["descricao"], avisar) if tipo == "personagem"
+                     else traducao.para_ingles([dados["descricao"]], avisar)[0])
         if modo == "padronizar":
             avisar(f"redesenhando a sua arte de {dados['nome']}")
             video_ia.padronizar_personagem(
@@ -436,26 +490,55 @@ class Serie:
             video_ia.desenhar_personagem(
                 descricao, temporario, dados["semente"], estilo, cache
             )
+        elif tipo == "objeto":
+            avisar(f"desenhando o objeto {dados['nome']}")
+            video_ia.desenhar_objeto(descricao, temporario, dados["semente"], estilo, cache)
+        elif modo == "radio":
+            avisar(f"pondo o rádio no cenário {ident}")
+            video_ia.por_no_cenario(
+                referencia, RADIO_EM_CENA, temporario, dados["semente"], estilo, cache,
+                self.dados.get("formato", "vertical"),
+            )
+            shutil.copyfile(referencia, referencia.with_name("sem_radio.png"))
         else:
             avisar(f"desenhando o cenário {ident}")
+            if dados.get("radio"):
+                descricao = f"{descricao.rstrip('. ')}. {RADIO_EM_CENA}"
             video_ia.desenhar_cenario(
                 descricao, temporario, dados["semente"], estilo, cache,
                 self.dados.get("formato", "vertical"),
             )
         os.replace(temporario, referencia)  # só troca depois que a nova existe
+        if tipo == "cenario" and dados.get("radio"):
+            dados["radio_na_arte"] = True
+            self.salvar()
+        else:
+            self._sem_radio_na_arte(tipo, ident)
         return referencia
+
+    def _sem_radio_na_arte(self, tipo: str, ident: str) -> None:
+        if self.item(tipo, ident).pop("radio_na_arte", None):
+            self.salvar()
 
     def desenhar(
         self, personagens: list[str], cenarios: list[str],
-        avisar: Callable[[str], None] = lambda _t: None,
+        avisar: Callable[[str], None] = lambda _t: None, objetos: list[str] = (),
     ) -> None:
         """Desenha só o que ainda não tem imagem; o que existe é a identidade da série."""
+        for ident in objetos:
+            if not self.referencia("objeto", ident).is_file():
+                self.gerar_arte("objeto", ident, avisar=avisar)
         for ident in personagens:
             if not self.ficha(ident).is_file():
                 self.gerar_arte("personagem", ident, avisar=avisar)
         for ident in cenarios:
+            lugar = self.item("cenario", ident)
             if not self.imagem_cenario(ident).is_file():
                 self.gerar_arte("cenario", ident, avisar=avisar)
+            elif (lugar.get("radio") and not lugar.get("radio_na_arte")
+                  and not self.original("cenario", ident).is_file()):
+                # arte enviada por você não é redesenhada sozinha: há um botão para isso
+                self.gerar_arte("cenario", ident, "radio", avisar=avisar)
 
     def amostra_de_voz(self, ident: str, texto: str = "") -> Path:
         """Um WAV curto na voz do personagem (ou do narrador), para ouvir antes."""
@@ -619,7 +702,7 @@ def pasta_cache() -> Path:
 
 _CENA = re.compile(r"^##\s*cena\b\s*\d*\s*[:\-–—]?\s*(?P<cenario>.*?)\s*$", re.IGNORECASE)
 _CAMPO = re.compile(
-    r"^(?P<campo>visual|movimento|a[cç][aã]o(?:[ \t]+[^:]{1,40}?)?|em cena|resumo|gancho|ideia"
+    r"^(?P<campo>visual|movimento|som|ambiente|r[aá]dio|a[cç][aã]o(?:[ \t]+[^:]{1,40}?)?|em cena|objetos|resumo|gancho|ideia"
     r"|evolu[cç][aã]o|dura[cç][aã]o)\s*:\s*(?P<valor>.*)$",
     re.IGNORECASE,
 )
@@ -715,10 +798,12 @@ def ler_cabecalho(texto: str, serie: Serie) -> dict:
     return topo
 
 
-def memoria(serie: Serie) -> dict:
+def memoria(serie: Serie, sem: str = "") -> dict:
     """O que os episódios já contaram: a linha do tempo e a evolução de cada um."""
     linha_do_tempo, personagens = [], {i: [] for i in serie.dados["personagens"]}
     for arquivo in serie.episodios():
+        if arquivo.stem == sem:  # quem está sendo reescrito não é passado
+            continue
         topo = ler_cabecalho(arquivo.read_text(encoding="utf-8"), serie)
         linha_do_tempo.append({"id": arquivo.stem, **topo})
         for item in topo["evolucao"]:
@@ -753,7 +838,7 @@ def ler_episodio(texto: str, serie: Serie) -> dict:
                     f"{', '.join(serie.dados['cenarios']) or 'nenhum'}."
                 )
             cena = {"cenario": lugar, "visual": "", "acao": "", "poses": {}, "movimento": "",
-                    "em_cena": [], "falas": []}
+                    "som": "", "ambiente": "", "radio": "", "em_cena": [], "objetos": [], "falas": []}
             episodio["cenas"].append(cena)
             continue
         campo = _CAMPO.match(linha)
@@ -774,6 +859,15 @@ def ler_episodio(texto: str, serie: Serie) -> dict:
                     if not quem or quem == NARRADOR:
                         raise SerieError(f"Linha {n}: {item!r} não é personagem da série.")
                     cena["em_cena"].append(quem)
+            elif nome == "objetos":
+                for item in filter(None, (v.strip() for v in valor.split(","))):
+                    peca = serie.objeto_citado(item)
+                    if not peca:
+                        raise SerieError(
+                            f"Linha {n}: o objeto {item!r} não está na série. Existentes: "
+                            f"{', '.join(serie.dados['objetos']) or 'nenhum'}."
+                        )
+                    cena["objetos"].append(peca)
             elif nome.startswith("acao-"):  # `Ação texugo:` é o que aquele personagem faz
                 citado = campo.group("campo").split(None, 1)[1].strip()
                 quem = serie.falante(citado)
@@ -802,7 +896,7 @@ def ler_episodio(texto: str, serie: Serie) -> dict:
         if not cena["falas"]:
             raise SerieError(f"Cena {i}: não tem nenhuma fala.")
     palavras = sum(len(f["texto"].split()) for c in episodio["cenas"] for f in c["falas"])
-    estimado = palavras / pl.PALAVRAS_POR_SEGUNDO
+    estimado = palavras / PALAVRAS_POR_SEGUNDO_DE_FALA
     limite = ENTREGA[serie.dados.get("formato", "vertical")]["limite"]
     if limite and estimado > limite - 5:
         raise SerieError(
@@ -810,6 +904,10 @@ def ler_episodio(texto: str, serie: Serie) -> dict:
             "ou mude o formato da série para horizontal."
         )
     episodio["estimado"] = round(estimado, 1)
+    falas = sum(len(c["falas"]) for c in episodio["cenas"])
+    episodio["estimado_video"] = round(
+        estimado + PAUSA_FALA * falas + FOLGA_CENA * len(episodio["cenas"]), 1
+    )
     return episodio
 
 
@@ -833,8 +931,16 @@ def escrever_episodio(episodio: dict, serie: Serie) -> str:
         linhas += [f"Ação {q}: {o}" for q, o in (cena.get("poses") or {}).items()]
         if cena.get("movimento"):
             linhas.append(f"Movimento: {cena['movimento']}")
+        if cena.get("som"):
+            linhas.append(f"Som: {cena['som']}")
+        if cena.get("ambiente"):
+            linhas.append(f"Ambiente: {cena['ambiente']}")
+        if cena.get("radio"):
+            linhas.append(f"Rádio: {cena['radio']}")
         if cena.get("em_cena"):
             linhas.append(f"Em cena: {', '.join(cena['em_cena'])}")
+        if cena.get("objetos"):
+            linhas.append(f"Objetos: {', '.join(cena['objetos'])}")
         linhas.append("")
         linhas += [f"{f['quem'].upper()}: {f['texto']}" for f in cena["falas"]]
     return "\n".join(linhas) + "\n"
@@ -851,6 +957,7 @@ def modelo_de_episodio(serie: Serie, titulo: str = "") -> str:
             "visual": "describe in English what appears in this scene",
             "acao": "describe in English the visible work the hands are doing",
             "movimento": "describe in English what moves and how the camera moves",
+            "som": "describe in English the sounds these actions make",
             "em_cena": personagens[:1],
             "falas": [{"quem": quem, "texto": passo}],
         }
@@ -863,7 +970,7 @@ def modelo_de_episodio(serie: Serie, titulo: str = "") -> str:
 
 # -------------------------------------------------------------------- LLM
 
-def _esquema(serie: Serie) -> dict:
+def _esquema(serie: Serie, por_cena: int = 4) -> dict:
     ids = list(serie.dados["personagens"])
     texto = {"type": "string"}
 
@@ -879,8 +986,13 @@ def _esquema(serie: Serie) -> dict:
         "acao": texto,
         "fazendo": {"type": "array", "maxItems": 3, "items": fazendo},
         "movimento": texto,
+        "som": texto,
+        "ambiente": texto,
+        "radio": {"type": "string", "enum": ["", "off"]},
         "em_cena": {"type": "array", "items": {"type": "string", "enum": ids or [""]}},
-        "falas": {"type": "array", "minItems": 1, "maxItems": 4, "items": fala},
+        "objetos": {"type": "array", "maxItems": 2,
+                    "items": {"type": "string", "enum": list(serie.dados["objetos"]) or [""]}},
+        "falas": {"type": "array", "minItems": 1, "maxItems": por_cena, "items": fala},
     })
     evolucao = objeto({"quem": {"type": "string", "enum": ids or [""]}, "texto": texto})
     return objeto({
@@ -892,10 +1004,10 @@ def _esquema(serie: Serie) -> dict:
     })
 
 
-def _biblia(serie: Serie) -> str:
+def _biblia(serie: Serie, sem: str = "") -> str:
     """Tudo que o roteirista precisa lembrar para a história seguir de onde parou."""
     d = serie.dados
-    lembrancas = memoria(serie)
+    lembrancas = memoria(serie, sem)
     partes = [f"Série: {d['nome']}."]
     if d.get("premissa"):
         partes.append(f"Premissa: {d['premissa']}")
@@ -921,6 +1033,9 @@ def _biblia(serie: Serie) -> str:
     if d["cenarios"]:
         partes.append("Cenários (use o id em `cenario`, ou vazio para outro lugar):")
         partes += [f"- {i}: {c['descricao']}" for i, c in d["cenarios"].items()]
+    if d.get("objetos"):
+        partes.append("Objetos da série (use o id em `objetos`):")
+        partes += [f"- {i}: {o['nome']}. {o['descricao']}" for i, o in d["objetos"].items()]
     partes.append("Estrutura de todo episódio, nesta ordem:")
     partes += [f"{n}. {passo}" for n, passo in enumerate(d["estrutura"], 1)]
     if lembrancas["episodios"]:
@@ -934,45 +1049,83 @@ def _biblia(serie: Serie) -> str:
     return "\n".join(partes)
 
 
+_FALA_DE_GENTE = """- O português é o do BRASIL FALADO no dia a dia, nunca o de Portugal nem o de redação:
+  "você" ou "cê", "a gente", "tá", "tô", "pra", "né", "peraí", "bora", "fala sério"; "vou voltar" em
+  vez de "voltarei"; "tá fechado" em vez de "estamos fechados". Proibido "diria eu", "estou a
+  fazer", "tu vais", "rapariga", "fixe" e ênclise como "digo-te".
+- Se a bíblia disser de onde alguém é, as falas dele usam o vocabulário e o jeito de lá, com
+  naturalidade: no máximo uma ou duas expressões por fala, sem virar caricatura.
+- É CONVERSA, não texto decorado: cada fala responde à anterior. Vale interromper, hesitar,
+  teimar, mudar de assunto e reagir curto ("Ué!", "Peraí.", "Hum..."). Varie o tamanho: umas
+  com duas palavras, outras com dez. Ninguém explica o que já se está vendo, e nem toda fala
+  é piada ou frase de efeito."""
+
+# é vídeo curto de rolar o dedo: quem não é fisgado nos primeiros segundos passa adiante
+_PRENDE = """- PRENDA QUEM ASSISTE (vídeo curto: em 2 segundos a pessoa decide se fica):
+  a PRIMEIRA fala já é o problema, uma acusação, um segredo ou uma pergunta que exige resposta;
+  nunca "bom dia", "oi" nem apresentação, e o narrador não abre o episódio.
+  Plante no começo uma pergunta que só se responde no final. Cada cena piora a situação ou
+  revela algo novo e termina deixando vontade de ver a próxima (uma ameaça, um flagra, uma
+  chegada, uma meia frase). Há uma reviravolta antes do final. O final responde a pergunta do
+  começo, fecha com a melhor piada e abre o gancho do próximo episódio.
+- Use os lugares da série: mude de cenário quando a história pedir, sem ficar tudo num só.
+- As falas têm de fazer sentido juntas: não cite parente, objeto ou fato que ninguém apresentou.
+"""
+
 _SISTEMA = """Você é roteirista-chefe de uma série animada, em português do Brasil.
 Responda somente com um JSON neste formato, sem mais nada:
 {"titulo": "...", "resumo": "...", "gancho": "...",
 "evolucao": [{"quem": "id", "texto": "..."}], "cenas": [{"cenario": "id ou vazio",
 "visual": "...", "acao": "...", "fazendo": [{"quem": "id", "o_que": "..."}],
-"movimento": "...", "em_cena": ["id"],
+"movimento": "...", "som": "...", "ambiente": "", "radio": "", "em_cena": ["id"], "objetos": [],
 "falas": [{"quem": "narrador ou id", "texto": "..."}]}]}
 
 Regras:
 - Respeite a bíblia da série: mesmos personagens, mesmo jeito de falar, mesma estrutura.
+- O elenco pode ser grande: use só quem a história deste episódio pede. Ninguém entra só para
+  aparecer, e cada cena tem no máximo 3 em `em_cena`.
 - Um episódio tem várias cenas, nunca uma só: siga a estrutura passo a passo, com conversa
   de verdade (um fala, o outro responde) e um final que fecha a piada.
 - A história continua: lembre o que já aconteceu, retome os fios soltos e encaixe as ideias
   do criador no rumo da série, sem atropelar nem repetir.
 - Aprofunde os personagens: cada um quer algo, reage do seu jeito e muda um pouco.
 - `falas`: frases curtas (até 18 palavras). Use `narrador` para narração.
-- O português é o do BRASIL FALADO no dia a dia, nunca o de Portugal nem o de redação:
-  "você", "a gente", "tá", "tô", "pra", "né", "peraí", "bora", "fala sério"; "vou voltar" em
-  vez de "voltarei"; "tá fechado" em vez de "estamos fechados". Proibido "diria eu", "estou a
-  fazer", "tu vais", "rapariga", "fixe" e ênclise como "digo-te".
-- Se a bíblia disser de onde alguém é, as falas dele usam o vocabulário e o jeito de lá, com
-  naturalidade: no máximo uma ou duas expressões por fala, sem virar caricatura.
+""" + _PRENDE + _FALA_DE_GENTE + """
 - `visual`: em INGLÊS, de 10 a 30 palavras: o que aparece no quadro e o que cada personagem
   está fazendo. Cite os personagens pelo id. Sem texto escrito na imagem.
 - `acao`: em INGLÊS, uma frase com o trabalho ou a ação física que se VÊ na cena, com as mãos
   e os objetos (ex.: "the badger cuts the owl's head feathers with scissors and a comb while
   she sits in the barber chair under a white cape"). Toda cena mostra o ofício ou a situação
   acontecendo: nunca dois personagens só parados conversando. A ação avança de cena em cena.
+  Movimentos pequenos e lentos: nada de jogar, voar, pular, correr ou bater asas, e nada solto
+  no ar (penas, fios, respingos, sopro, vapor, fumaça): a IA de vídeo deforma essas coisas.
 - `fazendo`: para cada personagem visível, em INGLÊS, o que o corpo e as mãos dele fazem nessa
   ação (ex.: "standing right behind her chair, cutting the feathers on top of her head with
   silver scissors"). Aqui o outro personagem é só "her", "him" ou "them", nunca o bicho nem o
   nome: citado de novo, o gerador desenha dois dele. Preencha para todos os visíveis.
 - `movimento`: em INGLÊS, como essa ação se mexe, numa frase; sem explosões nem câmera se
   mexendo muito.
+- `som`: em INGLÊS, o que se ouve das coisas que se veem ou acontecem NESTA cena (vassoura,
+  tesoura, capa, porta). Nada de som sem origem na cena, sem vozes e sem música. Vazio se nada
+  soa.
+- `ambiente`: vazio; só quando a cena soa diferente do lugar (noite, chuva, amanhecer), e aí em
+  INGLÊS.
+- `radio`: quase sempre VAZIO (o rádio do lugar segue tocando). "off" só com a loja fechada,
+  de madrugada ou num momento muito sério.
 - `em_cena`: ids dos personagens visíveis, no máximo 3.
+- `objetos`: ids de até 2 objetos da série que aparecem na cena, ou vazio. Use objeto para
+  prender: algo que some, muda de mão, guarda um segredo ou que o público fica de olho.
 - `resumo`: uma frase em português com o que aconteceu.
 - `gancho`: uma frase com o que fica em aberto para o próximo episódio.
 - `evolucao`: o que se descobriu ou mudou em cada personagem neste episódio (até 3 itens).
 - Não invente personagens novos com fala."""
+
+
+def tamanho_do_roteiro(segundos: float, passos: int) -> tuple[int, int]:
+    """Quantas cenas e quantas falas enchem o tempo pedido: tempo é conversa, não silêncio."""
+    falas = max(4, round(segundos / SEGUNDOS_POR_FALA))
+    cenas = min(max(passos, 1), max(3, int(segundos // 4)))
+    return min(12, max(cenas, round(falas / 5))), falas
 
 
 def escrever_com_llm(
@@ -1001,15 +1154,17 @@ def escrever_com_llm(
         pedido += [f"- {i['texto']}" for i in escolhidas]
     else:
         pedido.append("Sem ideia nova: continue a história de onde parou.")
-    palavras = int(segundos * pl.PALAVRAS_POR_SEGUNDO)
-    quantas = min(max(len(serie.dados["estrutura"]), 1), max(3, int(segundos // 4)))
+    quantas, falas = tamanho_do_roteiro(segundos, len(serie.dados["estrutura"]))
+    por_cena = math.ceil(falas / quantas)
+    palavras = int(segundos * PALAVRAS_POR_SEGUNDO_DE_VIDEO)
     pedido.append(
-        f"Escreva {quantas} cenas, na ordem da estrutura, cada uma com 1 a 3 falas. "
-        f"Some entre {int(palavras * 0.7)} e {palavras} palavras de fala ({segundos:.0f} segundos)."
+        f"Escreva {quantas} cenas, na ordem da estrutura, cada uma com {max(1, por_cena - 1)} a "
+        f"{por_cena + 1} falas, {falas} falas no total. Some perto de {palavras} palavras de "
+        f"fala ({segundos:.0f} segundos de vídeo)."
     )
-    if comfy.no_ar():
-        comfy.liberar()  # o LLM precisa da placa mais que o gerador parado
     provedor = llm.com_formato_garantido()
+    if llm.na_maquina(provedor) and comfy.no_ar():
+        comfy.liberar()  # o LLM precisa da placa mais que o gerador parado
     with llm.sem_ocupar_a_placa(provedor):
         for _tentativa in range(2):
             bruto = llm.chat_json(
@@ -1017,7 +1172,7 @@ def escrever_com_llm(
                 user="\n".join(pedido),
                 modelo=modelo,
                 temperatura=0.8,
-                schema=_esquema(serie),
+                schema=_esquema(serie, max(4, por_cena + 2)),
                 nome_schema="episodio",
                 p=provedor,
             )
@@ -1033,9 +1188,12 @@ def escrever_com_llm(
         raise SerieError("O LLM não devolveu cenas; tente de novo ou escreva em branco.")
     for cena in bruto["cenas"]:
         cena["em_cena"] = [i for i in cena.get("em_cena") or [] if serie.falante(i)][:3]
+        cena["objetos"] = [i for i in cena.get("objetos") or [] if i in serie.dados["objetos"]][:2]
         cena["visual"] = " ".join(str(cena.get("visual") or "").split())
         cena["movimento"] = " ".join(str(cena.get("movimento") or "").split())
         cena["acao"] = " ".join(str(cena.get("acao") or "").split())
+        for campo in ("som", "ambiente", "radio"):
+            cena[campo] = " ".join(str(cena.get(campo) or "").split())
         cena["poses"] = {
             serie.falante(f["quem"]): " ".join(str(f["o_que"]).split())
             for f in cena.pop("fazendo", None) or []
@@ -1058,66 +1216,131 @@ def escrever_com_llm(
     return destino
 
 
+_SISTEMA_ALONGAR = """Você é roteirista de uma série animada, em português do Brasil, e vai
+deixar um episódio mais longo com mais CONVERSA. Responda somente com este JSON:
+{"cenas": [{"falas": [{"quem": "narrador ou id", "texto": "..."}]}]}
+
+Regras:
+- As mesmas cenas, na mesma ordem e na mesma quantidade. O que se vê em cada uma não muda:
+  as falas combinam com a ação daquela cena.
+- Mantenha as falas que já existem, na ordem (pode mudar de leve), e desenvolva a conversa em
+  volta delas até chegar nelas: a pessoa conta, pergunta, desconfia, o outro responde.
+- A história é a mesma, com o mesmo começo e o mesmo final; não invente personagem com fala.
+""" + _FALA_DE_GENTE
+
+
+def alongar_com_llm(serie: Serie, ref: str, segundos: float = 0, modelo: str = "") -> Path:
+    """
+    Escreve mais falas num episódio até o tempo pedido, sem mexer no que se vê.
+
+    O texto anterior fica em `epNNN.bak`, ao lado.
+    """
+    arquivo = serie.caminho_episodio(ref)
+    original = arquivo.read_text(encoding="utf-8")
+    episodio = ler_episodio(original, serie)
+    segundos = segundos or episodio["duracao"]
+    if not segundos:
+        raise SerieError("Escolha o tempo do vídeo antes de escrever mais falas.")
+    if episodio["estimado_video"] >= segundos * 0.9:
+        raise SerieError(
+            f"O roteiro já tem fala para ~{episodio['estimado_video']:.0f}s; escolha um tempo maior."
+        )
+    cenas = episodio["cenas"]
+    antes = sum(len(c["falas"]) for c in cenas)
+    _quantas, falas = tamanho_do_roteiro(segundos, len(cenas))
+    por_cena = math.ceil(falas / len(cenas))
+    fala = {"type": "object", "additionalProperties": False, "required": ["quem", "texto"],
+            "properties": {"quem": {"type": "string",
+                                    "enum": [NARRADOR, *serie.dados["personagens"]]},
+                           "texto": {"type": "string"}}}
+    cena = {"type": "object", "additionalProperties": False, "required": ["falas"],
+            "properties": {"falas": {"type": "array", "minItems": 1,
+                                     "maxItems": por_cena + 2, "items": fala}}}
+    esquema = {"type": "object", "additionalProperties": False, "required": ["cenas"],
+               "properties": {"cenas": {"type": "array", "minItems": len(cenas),
+                                        "maxItems": len(cenas), "items": cena}}}
+    pedido = [
+        _biblia(serie, arquivo.stem), "", "O episódio a alongar:", "", original, "",
+        f"Devolva as {len(cenas)} cenas com {max(1, por_cena - 1)} a {por_cena + 1} falas cada, "
+        f"{falas} falas no total, perto de {int(segundos * PALAVRAS_POR_SEGUNDO_DE_VIDEO)} "
+        f"palavras ({segundos:.0f} segundos de vídeo). Hoje são {antes} falas.",
+    ]
+    provedor = llm.com_formato_garantido()
+    if llm.na_maquina(provedor) and comfy.no_ar():
+        comfy.liberar()
+    novas: list[list[dict]] = []
+    with llm.sem_ocupar_a_placa(provedor):
+        for _tentativa in range(2):
+            bruto = llm.chat_json(
+                system=_SISTEMA_ALONGAR, user="\n".join(pedido), modelo=modelo,
+                temperatura=0.8, schema=esquema, nome_schema="falas", p=provedor,
+            )
+            lista = bruto.get("cenas") if isinstance(bruto, dict) else None
+            tentativa = [
+                [
+                    {"quem": serie.falante(str(f.get("quem") or "")),
+                     "texto": " ".join(str(f.get("texto") or "").split())}
+                    for f in (c.get("falas") or []) if isinstance(f, dict)
+                ]
+                for c in (lista or []) if isinstance(c, dict)
+            ]
+            tentativa = [[f for f in c if f["quem"] and f["texto"]] for c in tentativa]
+            total = sum(map(len, tentativa))
+            if len(tentativa) == len(cenas) and all(tentativa) and total > sum(map(len, novas)):
+                novas = tentativa
+            if sum(map(len, novas)) >= falas * 0.7:
+                break
+            pedido.append(
+                f"A resposta anterior veio com {len(tentativa)} cena(s) e {total} fala(s). "
+                f"São {len(cenas)} cenas e {falas} falas."
+            )
+    if sum(map(len, novas)) <= antes:
+        raise SerieError("O LLM não escreveu mais falas; tente de novo ou escreva à mão.")
+    for cena_, linhas in zip(cenas, novas):
+        cena_["falas"] = linhas
+    episodio["duracao"] = int(segundos)
+    texto = escrever_episodio(episodio, serie)
+    ler_episodio(texto, serie)
+    arquivo.with_suffix(".bak").write_text(original, encoding="utf-8")
+    arquivo.write_text(texto, encoding="utf-8")
+    return arquivo
+
+
 # ----------------------------------------------------------------- produção
 
-def marcar_tempos(
-    episodio: dict, duracoes: list[list[float]], respiros: Optional[list[list[list[float]]]] = None,
-) -> list[dict]:
+def marcar_tempos(episodio: dict, duracoes: list[list[float]]) -> list[dict]:
     """
     Onde cada fala e cada cena começam, e os trechos de plano de cada cena.
 
     Um trecho acaba quando quem fala muda (cada um tem o próprio close) ou quando o próximo
-    passaria do que um clipe cobre. `respiros[cena][vaga]` são as durações dos planos sem
-    fala antes de cada fala; a última vaga é o fim da cena.
+    passaria do que um clipe cobre.
     """
     t, cenas = 0.0, []
-    for numero, (cena, falas) in enumerate(zip(episodio["cenas"], duracoes)):
-        vagas = respiros[numero] if respiros else [[] for _ in range(len(falas) + 1)]
-        inicio, marcas, cortes = t, [], []  # corte: (começo, quem fala, sem fala?)
-        for vaga, (fala, duracao) in enumerate(zip(cena["falas"], falas)):
-            for pausa in vagas[vaga]:
-                cortes.append((t, "", True))
-                t += pausa
+    for cena, falas in zip(episodio["cenas"], duracoes):
+        inicio, marcas, cortes = t, [], []  # corte: (começo, quem fala)
+        for fala, duracao in zip(cena["falas"], falas):
             marcas.append({**fala, "inicio": round(t, 3), "duracao": duracao})
             quem = fala["quem"]
             if (
-                not cortes or cortes[-1][2] or cortes[-1][1] != quem
+                not cortes or cortes[-1][1] != quem
                 or t + duracao - cortes[-1][0] > video_ia.PLANO_MAX
             ):
-                cortes.append((t, quem, False))
+                cortes.append((t, quem))
             t += duracao + PAUSA_FALA
         t = round(t - PAUSA_FALA + FOLGA_CENA, 3)
-        for pausa in vagas[-1]:
-            cortes.append((t, "", True))
-            t += pausa
-        t = round(t, 3)
 
         limites = [c[0] for c in cortes[1:]] + [t]
         trechos = [
             (round(fim - desde, 3), "" if orador == NARRADOR else orador)
-            for (desde, orador, _mudo), fim in zip(cortes, limites)
+            for (desde, orador), fim in zip(cortes, limites)
         ]
         textos = [
-            "" if mudo else " ".join(
-                m["texto"] for m in marcas if desde - 1e-3 <= m["inicio"] < fim - 1e-3
-            )
-            for (desde, _quem, mudo), fim in zip(cortes, limites)
+            " ".join(m["texto"] for m in marcas if desde - 1e-3 <= m["inicio"] < fim - 1e-3)
+            for (desde, _quem), fim in zip(cortes, limites)
         ]
         cenas.append({"inicio": round(inicio, 3), "duracao": round(t - inicio, 3),
-                      "falas": marcas, "trechos": trechos, "textos": textos,
-                      "silenciosos": [mudo for _desde, _quem, mudo in cortes]})
+                      "falas": marcas, "trechos": trechos, "textos": textos})
     return cenas
-
-
-def esticar(episodio: dict, duracoes: list[list[float]], alvo: float) -> list[dict]:
-    """`marcar_tempos` com os planos sem fala que levam o episódio até `alvo` segundos."""
-    justo = marcar_tempos(episodio, duracoes)
-    natural = justo[-1]["inicio"] + justo[-1]["duracao"]
-    quantos, cada = improviso.quantos_planos(alvo - natural, video_ia.PLANO_MAX)
-    if not quantos:
-        return justo
-    vagas = improviso.repartir(quantos, [len(falas) for falas in duracoes])
-    return marcar_tempos(episodio, duracoes, [[[cada] * n for n in cena] for cena in vagas])
 
 
 def _voz_de(serie: Serie, quem: str) -> dict:
@@ -1132,54 +1355,58 @@ def _elenco_da_cena(serie: Serie, cena: dict) -> list[str]:
     ]
     falam = [f["quem"] for f in cena["falas"] if f["quem"] != NARRADOR]
     ocupados = list(cena.get("poses") or {})
-    return list(dict.fromkeys(
-        [*cena["em_cena"], *falam, *ocupados, *citados]
-    ))[:video_ia.MAX_PERSONAGENS]
+    # sem corte aqui: quem fala não pode sumir; o limite por plano é da decupagem
+    return list(dict.fromkeys([*cena["em_cena"], *falam, *ocupados, *citados]))
 
 
 def _em_ingles(serie: Serie, roteiro: dict, avisar: Callable[[str], None]) -> None:
     """O gerador entende inglês: traduz aparências e, com o elenco por contexto, as cenas."""
-    itens = [*roteiro["personagens"], *roteiro["cenarios"]]
-    for item, ingles in zip(itens, traducao.para_ingles([i["descricao"] for i in itens], avisar)):
+    for item in roteiro["personagens"]:
+        item["descricao"] = traducao.personagem_para_ingles(item["descricao"], avisar)
+    lugares_pt = [i["descricao"] for i in roteiro["cenarios"]]
+    for item, ingles in zip(roteiro["cenarios"], traducao.para_ingles(lugares_pt, avisar)):
+        item["descricao"] = ingles
+    pecas = roteiro.get("objetos") or []
+    for item, ingles in zip(pecas, traducao.para_ingles([p["descricao"] for p in pecas], avisar)):
         item["descricao"] = ingles
     elenco = "\n".join(
         f"- {serie.dados['personagens'][p['nome']]['nome']}: {p['descricao']}"
         for p in roteiro["personagens"]
     )
+    lugares = roteiro["cenarios"]
     linhas = [
         texto for c in roteiro["cenas"]
-        for texto in (c["visual"], c["movimento"], c["acao"], *c["poses"].values())
-    ]
+        for texto in (c["visual"], c["movimento"], c["acao"], c["som"], c["ambiente"],
+                      c["radio"], *c["poses"].values())
+    ] + [lugar[campo] for lugar in lugares for campo in ("ambiente", "radio")]
     traduzidas = iter(traducao.para_ingles(linhas, avisar, elenco))
     for cena in roteiro["cenas"]:
         cena["visual"], cena["movimento"] = next(traduzidas), next(traduzidas)
-        cena["acao"] = next(traduzidas)
+        cena["acao"], cena["som"] = next(traduzidas), next(traduzidas)
+        cena["ambiente"], cena["radio"] = next(traduzidas), next(traduzidas)
         cena["poses"] = {quem: next(traduzidas) for quem in cena["poses"]}
+    for lugar in lugares:
+        lugar["ambiente"], lugar["radio"] = next(traduzidas), next(traduzidas)
+        if lugar["radio"]:  # o rádio que toca tem de aparecer no quadro
+            lugar["descricao"] = f"{lugar['descricao'].rstrip('. ')}. {RADIO_EM_CENA}"
 
 
-def _preencher_respiros(
-    serie: Serie, roteiro: dict, tempos: list[dict], arquivo: Path,
-    avisar: Callable[[str], None],
-) -> None:
-    """Diz o que mostrar em cada plano sem fala que o tempo pedido abriu."""
-    quantos = [sum(c["silenciosos"]) for c in tempos]
-    if not any(quantos):
-        return
-    aparencias = {p["nome"]: p["descricao"] for p in roteiro["personagens"]}
-    lugares = {c["nome"]: c["descricao"] for c in roteiro["cenarios"]}
-    pedidos = [
-        {
-            "lugar": lugares.get(c["cenario"], ""), "visual": c["visual"], "acao": c["acao"],
-            "poses": c["poses"], "personagens": c["personagens"], "aparencias": aparencias,
-            "falas": [f"{f['quem']}: {f['texto']}" for f in tempo["falas"]],
-        }
-        for c, tempo in zip(roteiro["cenas"], tempos)
-    ]
-    inventados = improviso.planos_silenciosos(pedidos, quantos, arquivo, avisar)
-    comfy.subir(avisar)  # inventar pode ter liberado a placa
-    for cena, tempo, planos in zip(roteiro["cenas"], tempos, inventados):
-        fila = iter(planos)
-        cena["respiros"] = [next(fila) if mudo else None for mudo in tempo["silenciosos"]]
+def capa_do_episodio(serie: "Serie", ep_id: str, proxima: bool = False) -> Path:
+    """A capa para postar; `proxima` troca o quadro. Sai também ao lado do vídeo."""
+    arquivo = serie.pasta / "episodios" / f"{ep_id}.md"
+    if not arquivo.is_file():
+        raise SerieError(f"Não achei o episódio {ep_id}.")
+    linhas = arquivo.read_text(encoding="utf-8").splitlines()
+    titulo = next((l[2:].strip() for l in linhas if l.startswith("# ")), ep_id)
+    try:
+        registro = json.loads((arquivo.with_suffix("") / "resultado.json").read_text(encoding="utf-8"))
+        video = Path(registro["saida"])
+    except (OSError, ValueError, KeyError, TypeError):
+        video = None
+    return capa.gerar(
+        arquivo.with_suffix(""), serie.dados["nome"], int(re.sub(r"\D", "", ep_id) or 1), titulo,
+        proxima=proxima, copia=video.with_name(f"{video.stem}_capa.jpg") if video else None,
+    )
 
 
 def tirar_capa(video: Path, destino: Path, instante: float = 1.2) -> None:
@@ -1216,18 +1443,29 @@ def produzir(
                 "texto": fala["texto"], "destino": pasta / "falas" / f"c{i:02d}_f{j:02d}.wav",
                 "voz": voz["voz"], "tom": voz.get("tom", 0.0), "ritmo": voz.get("ritmo", 1.0),
             })
+    livre = shutil.disk_usage(serie.pasta).free / 1e9
+    if livre < ESPACO_MINIMO_GB:
+        raise SerieError(
+            f"Só há {livre:.1f} GB livres no disco da série. Libere ao menos "
+            f"{ESPACO_MINIMO_GB} GB antes de produzir."
+        )
     comfy.conferir_cancelamento()
     avisar(f"vozes: {len(pedidos)} fala(s)")
     prontas_todas = iter(vozes.sintetizar_lote(pedidos, avisar, reaproveitar=True))
     falas_prontas = [[next(prontas_todas) for _ in c["falas"]] for c in episodio["cenas"]]
-    cenas = esticar(
-        episodio, [[f["duracao"] for f in p] for p in falas_prontas], episodio["duracao"],
-    )
+    cenas = marcar_tempos(episodio, [[f["duracao"] for f in p] for p in falas_prontas])
+    natural = cenas[-1]["inicio"] + cenas[-1]["duracao"]
+    if episodio["duracao"] and natural < episodio["duracao"] * 0.8:
+        avisar(
+            f"o roteiro tem fala para {natural:.0f}s, menos que os {episodio['duracao']}s "
+            "pedidos: escreva mais falas para chegar lá"
+        )
 
     elenco = [_elenco_da_cena(serie, c) for c in episodio["cenas"]]
     personagens = list(dict.fromkeys(i for nomes in elenco for i in nomes))
     lugares = list(dict.fromkeys(c["cenario"] for c in episodio["cenas"] if c["cenario"]))
-    serie.desenhar(personagens, lugares, avisar)
+    objetos = list(dict.fromkeys(o for c in episodio["cenas"] for o in c.get("objetos") or []))
+    serie.desenhar(personagens, lugares, avisar, objetos)
 
     formato = serie.dados.get("formato", "vertical")
     entrega = ENTREGA[formato]
@@ -1242,8 +1480,15 @@ def produzir(
         ],
         "cenarios": [
             {"nome": i, "descricao": serie.dados["cenarios"][i]["descricao"],
-             "imagem": serie.imagem_cenario(i)}
+             "imagem": serie.imagem_cenario(i),
+             "ambiente": serie.dados["cenarios"][i].get("ambiente", ""),
+             "radio": serie.dados["cenarios"][i].get("radio", "")}
             for i in lugares
+        ],
+        "objetos": [
+            {"nome": i, "descricao": serie.dados["objetos"][i]["descricao"],
+             "imagem": serie.referencia("objeto", i)}
+            for i in objetos
         ],
         "cenas": [
             {
@@ -1251,9 +1496,13 @@ def produzir(
                 "visual": cena["visual"],
                 "movimento": cena["movimento"],
                 "acao": cena.get("acao") or "",
+                "som": cena.get("som") or "",
+                "ambiente": cena.get("ambiente") or "",
+                "radio": cena.get("radio") or "",
                 "poses": dict(cena.get("poses") or {}),
                 "parado": chave(cena["movimento"]) == "parado",
                 "cenario": cena["cenario"],
+                "objetos": list(cena.get("objetos") or []),
                 "personagens": nomes,
                 "trechos": tempos["trechos"],
                 "textos": tempos["textos"],
@@ -1271,12 +1520,15 @@ def produzir(
     }
     comfy.subir(avisar)
     _em_ingles(serie, roteiro, avisar)
-    _preencher_respiros(serie, roteiro, cenas, pasta / "improviso.json", avisar)
     planos = video_ia.planejar(roteiro, [c["duracao"] for c in cenas])
     avisar(f"{len(planos)} planos de vídeo para gerar na placa")
     clipes = video_ia.gerar_filme(
         roteiro, [c["duracao"] for c in cenas], pasta / "cenas",
         semente(serie.dados["id"], arquivo.stem), avisar, pasta_cache(),
+    )
+    _sonorizar(
+        serie, roteiro, cenas, clipes, pasta,
+        semente(serie.dados["id"], arquivo.stem, "som"), avisar,
     )
 
     loja = store or ProjectStore()
@@ -1337,7 +1589,85 @@ def produzir(
     (pasta / "resultado.json").write_text(
         json.dumps(resumo, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    if saida:
+        try:
+            avisar("montando a capa para postar")
+            capa_do_episodio(serie, arquivo.stem)
+        except (capa.CapaError, OSError) as e:
+            avisar(f"sem capa: {e}")
     return resumo
+
+
+def _sonorizar(
+    serie: Serie, roteiro: dict, tempos: list[dict], clipes: list[Path], pasta: Path,
+    semente_base: int, avisar: Callable[[str], None],
+) -> None:
+    """
+    Põe ambiente, rádio e sons das ações no áudio de cada clipe de cena.
+
+    O vídeo já custou horas de placa: se o som falhar, ele sai sem, com o aviso.
+    """
+    if not som.disponivel():
+        avisar("modelo de som ausente: o vídeo sai sem ambiente, rádio nem efeitos")
+        return
+    def de_fundo(texto: str) -> str:
+        sem = not texto or chave(texto) in SEM_SOM
+        return "" if sem else f"{texto}, very soft, no voices, no music"
+
+    def no_radio(texto: str) -> str:
+        sem = not texto or chave(texto) in SEM_SOM
+        return "" if sem else f"{texto}, instrumental, no vocals"
+
+    lugares = [
+        {
+            "nome": lugar["nome"],
+            "ambiente": de_fundo(lugar["ambiente"] or (
+                f"quiet room tone inside {lugar['descricao'].rstrip('. ')}, light everyday noise"
+            )),
+            "radio": no_radio(lugar["radio"]),
+        }
+        for lugar in roteiro["cenarios"]
+    ]
+    fontes: list[dict] = []  # de onde cada cena tira o ambiente e o rádio
+    for n, cena in enumerate(roteiro["cenas"], 1):
+        daqui = {"ambiente": cena["cenario"], "radio": cena["cenario"]}
+        proprio = {"nome": f"cena{n}_{cena['cenario']}".rstrip("_")}
+        for tipo, pedido in (("ambiente", de_fundo), ("radio", no_radio)):
+            if cena.get(tipo):  # a cena manda: outro som, ou nenhum
+                proprio[tipo] = pedido(cena[tipo])
+                daqui[tipo] = proprio["nome"]
+        if len(proprio) > 1:
+            lugares.append(proprio)
+        fontes.append(daqui)
+    efeitos = [
+        (f"{c['som']}, clear foley sound effect, no voices, no music" if c["som"] else "",
+         t["duracao"])
+        for c, t in zip(roteiro["cenas"], tempos)
+    ]
+    try:
+        prontos, das_cenas = som.preparar(
+            lugares, efeitos, serie.pasta / "som", pasta / "efeitos", semente_base,
+            pasta_cache(), avisar,
+        )
+        for cena, fonte, marca, clipe, efeito in zip(
+            roteiro["cenas"], fontes, tempos, clipes, das_cenas
+        ):
+            clipe = Path(clipe)
+            temporario = clipe.with_name(f"{clipe.stem}_som{clipe.suffix}")
+            feito = som.misturar(
+                clipe, temporario, inicio=marca["inicio"], duracao=marca["duracao"],
+                ambiente=(prontos.get(fonte["ambiente"]) or {}).get("ambiente"),
+                radio=(prontos.get(fonte["radio"]) or {}).get("radio"), efeito=efeito,
+                falas=cena["falas"],
+            )
+            if feito != clipe:
+                os.replace(feito, clipe)
+    except comfy.Cancelado:
+        raise
+    except (comfy.ComfyError, som.SomError, OSError, subprocess.SubprocessError) as e:
+        avisar(f"não consegui sonorizar ({e}); o vídeo segue sem o som do lugar")
+    finally:
+        comfy.liberar()
 
 
 def planos_a_conferir(pasta: Path, avisar: Callable[[str], None] = lambda _t: None) -> list[dict]:
@@ -1347,7 +1677,14 @@ def planos_a_conferir(pasta: Path, avisar: Callable[[str], None] = lambda _t: No
     Sem teto de movimento: ele foi calibrado em outra animação, e um plano bom do Wan
     mediu 35,5 contra os 40 do teto. O que se aponta é plano parado e cor que foge.
     """
-    clipes = sorted((pasta / "cenas").glob("bruto_*.mp4"))
+    try:
+        planos = json.loads((pasta / "cenas" / "planos.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        planos = []
+    # só os planos deste corte: a pasta guarda sobras de versões mais longas
+    nomes = [p["clipe"] for p in planos if p.get("clipe")]
+    clipes = [pasta / "cenas" / n for n in nomes if (pasta / "cenas" / n).is_file()]
+    clipes = clipes or sorted((pasta / "cenas").glob("bruto_*.mp4"))  # corte sem mapa
     if not clipes:
         return []
     try:
@@ -1355,10 +1692,6 @@ def planos_a_conferir(pasta: Path, avisar: Callable[[str], None] = lambda _t: No
     except (OSError, RuntimeError, ValueError) as e:
         avisar(f"não consegui medir os planos: {e}")
         return []
-    try:
-        planos = json.loads((pasta / "cenas" / "planos.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        planos = []
     de_proposito = {p.get("clipe") for p in planos if p.get("parado")}  # a sala vazia
     ruins = []
     for numero, (clipe, medida) in enumerate(zip(clipes, medidas), 1):
@@ -1410,10 +1743,23 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--padronizar", action="store_true", help="redesenha a sua arte como ficha")
     c.add_argument("--sem-ficha", action="store_true", help="não desenha agora")
 
+    c = sub.add_parser("capa", help="monta a capa de um episódio já desenhado")
+    c.add_argument("serie")
+    c.add_argument("episodio")
+    c.add_argument("--proxima", action="store_true", help="troca o quadro da capa")
+
+    c = sub.add_parser("objeto", help="cria um objeto da série e desenha a imagem")
+    c.add_argument("serie")
+    c.add_argument("nome")
+    c.add_argument("descricao", nargs="?", default="")
+    c.add_argument("--arte", default="", help="imagem sua no lugar da desenhada")
+
     c = sub.add_parser("cenario", help="cria um cenário fixo e desenha a imagem")
     c.add_argument("serie")
     c.add_argument("id")
     c.add_argument("--descricao", default="", help="o lugar, em inglês")
+    c.add_argument("--ambiente", help="como o lugar soa; 'nenhum' deixa sem som de fundo")
+    c.add_argument("--radio", help="a música que toca num rádio em cena; vazio tira o rádio")
     c.add_argument("--arte", default="", help="sua imagem deste lugar")
     c.add_argument("--refazer", action="store_true")
     c.add_argument("--sem-imagem", action="store_true")
@@ -1447,10 +1793,12 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("serie")
     c.add_argument("episodio")
     c.add_argument("--sem-render", action="store_true")
-    c.add_argument(
-        "--duracao", default=None,
-        help="tempo do vídeo (2:00, 90 s, 2 min); fica gravado no episódio. 'auto' desliga",
-    )
+
+    c = sub.add_parser("alongar", help="escreve mais falas até o episódio ter o tempo pedido")
+    c.add_argument("serie")
+    c.add_argument("episodio")
+    c.add_argument("--duracao", required=True, help="tempo do vídeo: 1:00, 90 s, 2 min")
+    c.add_argument("--modelo", default="")
     return p
 
 
@@ -1484,9 +1832,22 @@ def _rodar(args: argparse.Namespace) -> None:
             serie.desenhar([ident], [], print)
         if serie.ficha(ident).is_file():
             print(f"ficha: {serie.ficha(ident)}")
+    elif args.comando == "capa":
+        print(f"capa: {capa_do_episodio(Serie.abrir(args.serie), args.episodio, args.proxima)}")
+    elif args.comando == "objeto":
+        serie = Serie.abrir(args.serie)
+        serie.adicionar_objeto(args.nome, args.descricao, nome=args.nome)
+        ident = chave(args.nome)
+        if args.arte:
+            serie.importar_arte("objeto", ident, Path(args.arte).read_bytes())
+        else:
+            serie.gerar_arte("objeto", ident, "novo", print)
+        print(f"imagem: {serie.referencia('objeto', ident)}")
     elif args.comando == "cenario":
         serie = Serie.abrir(args.serie)
-        serie.adicionar_cenario(args.id, args.descricao)
+        serie.adicionar_cenario(
+            args.id, args.descricao, ambiente=args.ambiente, radio=args.radio,
+        )
         ident = chave(args.id)
         if args.arte:
             serie.importar_arte("cenario", ident, Path(args.arte).read_bytes())
@@ -1529,10 +1890,13 @@ def _rodar(args: argparse.Namespace) -> None:
         arquivo = serie.caminho_episodio(args.episodio)
         episodio = ler_episodio(arquivo.read_text(encoding="utf-8"), serie)
         print(f"ok: {len(episodio['cenas'])} cenas, ~{episodio['estimado']:.0f}s de fala")
+    elif args.comando == "alongar":
+        serie = Serie.abrir(args.serie)
+        definir_duracao(serie, args.episodio, args.duracao)
+        destino = alongar_com_llm(serie, args.episodio, modelo=args.modelo)
+        print(f"mais falas em {destino} (antes: {destino.stem}.bak)")
     else:
         serie = Serie.abrir(args.serie)
-        if args.duracao is not None:
-            definir_duracao(serie, args.episodio, args.duracao)
         resumo = produzir(serie, args.episodio, render=not args.sem_render)
         print(json.dumps(resumo, ensure_ascii=False, indent=2))
 

@@ -627,9 +627,9 @@ function buildResultCard(item, isFresh) {
 
     if (item.kind === 'video') {
         const video = document.createElement('video');
-        video.src = item.url;
+        video.src = `${item.url}#t=0.5`; // mostra um quadro em vez do retângulo preto
         video.controls = true;
-        video.preload = 'none';
+        video.preload = 'metadata';
         video.playsInline = true;
         media.appendChild(video);
     } else if (item.kind === 'image' || item.kind === 'gif') {

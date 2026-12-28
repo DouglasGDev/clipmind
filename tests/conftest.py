@@ -22,6 +22,8 @@ os.environ["CLIPMIND_PROJECTS"] = str(_TMP_ROOT / "projects")
 # O estado de IA (provedor/modelo ativos) é por máquina: os testes nunca podem ler
 # nem escrever o state/ai.json de quem desenvolve.
 os.environ["CLIPMIND_AI_STATE"] = str(_TMP_ROOT / "ai.json")
+# a voz natural instalada na máquina não pode mudar o catálogo dos testes
+os.environ["CLIPMIND_CHATTERBOX_MODELOS"] = str(_TMP_ROOT / "sem-chatterbox")
 
 import pytest  # noqa: E402
 

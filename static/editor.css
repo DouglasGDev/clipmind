@@ -14,34 +14,6 @@ body.editor-body {
     font-size: 13px;
 }
 
-.ed-topbar {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    padding: 10px 16px;
-    border-bottom: 1px solid var(--border);
-    background: rgba(13, 15, 19, 0.92);
-    flex: none;
-    z-index: 40;
-}
-
-.ed-topbar .brand {
-    gap: 10px;
-    flex: none;
-}
-
-.ed-topbar .brand h1 {
-    font-size: 18px;
-}
-
-.ed-topbar .brand p {
-    font-size: 11px;
-}
-
-.ed-topbar .brand-mark {
-    font-size: 24px;
-}
-
 .project-switcher {
     display: flex;
     align-items: center;
@@ -68,17 +40,6 @@ body.editor-body {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-}
-
-.ed-topbar .topbar-actions {
-    flex: none;
-    gap: 8px;
-    flex-wrap: nowrap;
-}
-
-.ed-topbar .status {
-    max-width: 260px;
-    padding: 6px 12px;
 }
 
 /* ------------------------------------------------------------------ shell */
@@ -1736,7 +1697,7 @@ dialog h2 {
     .ed-left {
         display: none;
         position: fixed;
-        top: 60px;
+        top: 126px;
         left: 0;
         bottom: 0;
         width: 250px;
@@ -1781,8 +1742,8 @@ dialog h2 {
         min-height: 300px;
     }
 
-    .ed-topbar {
+    .ed-faixa,
+    .project-switcher {
         flex-wrap: wrap;
-        height: auto;
     }
 }

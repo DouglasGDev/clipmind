@@ -27,11 +27,28 @@ TIPOS = {
     "reacao": "Reação",
     "acao": "Ação",
     "detalhe": "Detalhe das mãos",
-    "objeto": "Detalhe do cenário",
 }
-CAMERAS_DE_RESPIRO = ("aproxima", "desliza", "afasta")
 # a pose que age sobre o outro: sem ele no quadro, a capa vai parar numa cadeira vazia
 _NO_OUTRO = re.compile(r"\b(for|over|behind|off|around|on top of)\s+(her|him|them)\b")
+# mexendo no corpo do outro, o por cima do ombro e o plano de perto desenhavam alguém duas vezes
+_NO_CORPO = re.compile(  # o verbo importa: "o penacho na cabeça dela" é a própria, não é ofício
+    r"\b(cutting|trimming|snipping|combing|brushing|washing|drying|styling|shaving|painting|"
+    r"touching|fixing)\b[^.]*\b(her|his|their)\s+(head|hair|feathers|fur|face|beak|neck|"
+    r"shoulders)\b"
+)
+# "a cabeça dela" o modelo de imagem punha no próprio barbeiro: apontar a imagem resolveu
+_NA_CABECA = re.compile(r"\b(her|his|their) (head|hair)\b")
+# pedir "mãos expressivas" a uma ave dava mão de gente na ponta da asa
+_AVE = re.compile(
+    r"\b(owl|bird|parrot|toucan|duck|chicken|hen|rooster|penguin|crow|eagle|goose|peacock|"
+    r"macaw|parakeet|swan|flamingo|hummingbird|pigeon|dove|seagull|hawk|stork|heron)\b"
+)
+_SENTADO = re.compile(r"\b(sit|sits|sitting|seated)\b")
+_DE_PE = re.compile(r"\b(stand|stands|standing)\b")
+# "bem à esquerda" só servia para deixar lugar a quem saiu do quadro
+_NO_LADO = re.compile(r"^(far )?(to|on) the (left|right)( side)?( of the frame)?,\s*")
+# quem está de capa continua de capa no plano de perto
+_DE_CAPA = re.compile(r"\bunder\b[^,]*\bcape\b")
 # o gerador punha mãos de gente, trocava o avental de dono e inventava rótulos
 SO_ELES = "No humans and no human hands anywhere. Each character wears only its own clothes."
 # (onde fica, para onde olha, borda oposta)
@@ -42,13 +59,26 @@ LADOS = (
      "turned three-quarters toward the left side of the image, both eyes visible", "left"),
     ("in the middle of the frame", "turned slightly to the side, both eyes visible", "left"),
 )
-# o quadro de partida tem a boca fechada: aberta, o modelo de sincronia a deixa aberta
+# o quadro de partida tem a boca fechada: aberta, o modelo de vídeo a deixa aberta no
+# silêncio. Quem abre a boca no tempo da fala é o `boca.py`
 BOCA_FECHADA = "mouth (or beak) closed, about to speak"
 # no close o modelo de imagem ignora a frase acima e abre um sorriso; esta redação fecha
 BOCA_SELADA = "mouth shut, not talking, no teeth and no tongue, serious pensive face"
 # sem isto o modelo de imagem repete o personagem no espelho ou no canto do quadro
 SOZINHO = (
     "Exactly one character in the whole image: no second character, no copy, no reflection."
+)
+# só "from the waist up" o modelo de imagem ignorava e desenhava o corpo inteiro
+CINTURA = "framed from the waist up, the hips and legs cut off by the bottom edge of the frame"
+# vai na frente do pedido: com o ofício primeiro, quem falava olhava para as mãos e a boca sumia
+FALA_TRABALHANDO = (
+    "The character ({quem}) talks while working, head up and face toward the camera, the mouth "
+    "opening wide and closing on every word."
+)
+# o modelo de fala virava quem ouve de frente, para ter mais um rosto para mexer
+OUVINTE = (
+    "The other character ({quem}) only listens: it keeps its back to the camera the whole time "
+    "and its head never turns."
 )
 PARADO = (
     "The camera is completely static, the background does not move, nothing appears, "
@@ -76,7 +106,20 @@ class Estado:
     ultimo: str = ""  # tipo do plano anterior
     alternancia: int = 0
     aberturas: int = 0  # cenas com ação já abertas, para alternar ação e detalhe
+    deve_acao: bool = False  # a cena tem ofício e o plano dele ainda não apareceu
+    abriu: str = ""  # quem falou primeiro na cena: é citado primeiro no plano do ofício
     lados: dict = field(default_factory=dict)
+
+    def posicionar(self, presentes: list) -> None:
+        """O lado é de quem entra primeiro; só muda se dois do mesmo plano o dividiriam."""
+        ocupados: set = set()
+        for ident in presentes:
+            self.lado(ident)
+            vaga = min(self.lados[ident], len(LADOS) - 1)
+            if vaga in ocupados:  # elenco grande: o quarto personagem caía em cima do terceiro
+                vaga = next((i for i in range(len(LADOS)) if i not in ocupados), vaga)
+                self.lados[ident] = vaga
+            ocupados.add(vaga)
 
     def lado(self, ident: str) -> tuple[str, str, str]:
         if ident not in self.lados:
@@ -96,6 +139,10 @@ def _quem(estado: Estado, ident: str, imagem: int) -> str:
     )
 
 
+def e_ave(aparencia: str) -> bool:
+    return bool(_AVE.search(aparencia))
+
+
 def _forte(texto: str) -> bool:
     return str(texto).rstrip().endswith(("!", "?!"))
 
@@ -108,6 +155,17 @@ def _escolher(
         return "geral"
     if not orador:
         return "geral"
+    if _AVE.search(estado.elenco[orador]):
+        # bico só se vê de perto: nada de plano aberto, de costas ou cortar para quem ouve
+        if _forte(texto) and estado.ultimo != "close":
+            return "close"
+        giro = ("medio", "close", "baixo")
+        tipo = giro[estado.alternancia % len(giro)]
+        if tipo == estado.ultimo:
+            estado.alternancia += 1
+            tipo = giro[estado.alternancia % len(giro)]
+        estado.alternancia += 1
+        return tipo
     if continuacao:  # fala longa: corta para quem ouve, a voz continua por cima
         return "reacao" if acompanhado and estado.ultimo != "reacao" else "medio"
     if _forte(texto) and estado.ultimo != "close":
@@ -120,10 +178,18 @@ def _escolher(
 
 def _falando(estado: Estado, ident: str, pose: str = "") -> str:
     _onde, olhar, _borda = estado.lado(ident)
-    corpo = (
-        f"while busy {pose.rstrip('. ')}: the hands keep working the whole time" if pose
-        else "gentle hand gestures"
-    )
+    ocupado = pose.rstrip(". ")
+    if e_ave(estado.elenco[ident]):  # "gesticular com as asas" virava voo
+        corpo = "the wings stay folded close to the body"
+        corpo = f"while {ocupado}: {corpo}" if ocupado else corpo
+        return (
+            f"The character ({estado.elenco[ident]}) is speaking to someone off screen with "
+            f"energy, {olhar}: lively head nods and tilts, blinking, {corpo}. {PARADO}"
+        )
+    if ocupado:
+        corpo = f"while busy {ocupado}: the hands keep working slowly"
+    else:
+        corpo = "gentle hand gestures"
     return (
         f"The character ({estado.elenco[ident]}) is talking to someone off screen, {olhar}: "
         "the mouth (or beak) opens and closes with each word, natural head movements, "
@@ -131,9 +197,21 @@ def _falando(estado: Estado, ident: str, pose: str = "") -> str:
     )
 
 
+def _no_outro(pose: str, alvo: int, onde: str = "") -> str:
+    """Quem age na cabeça do outro aponta para ele, senão penteava a si mesmo."""
+    if not _NO_CORPO.search(pose):  # "segurando a própria cabeça" não é ofício
+        return pose
+    return _NA_CABECA.sub(
+        f"the head of the character from image {alvo}{onde}, both arms reaching forward and down",
+        pose,
+    )
+
+
 def _trabalho(estado: Estado, visiveis: list, acao: str, poses: dict, detalhe: bool) -> tuple:
     """Os pedidos do plano que mostra o ofício acontecendo, com a fala por cima."""
     feitos = [str(poses.get(p) or "").rstrip(". ") for p in visiveis]
+    if len(feitos) == 2:  # com três não dá para saber de quem é a cabeça
+        feitos = [_no_outro(feito, 2 - i) for i, feito in enumerate(feitos)]
     elenco = " ".join(
         f"{_quem(estado, p, i).capitalize()}, is {feito}." if feito
         else f"{_quem(estado, p, i).capitalize()}."
@@ -156,75 +234,76 @@ def _trabalho(estado: Estado, visiveis: list, acao: str, poses: dict, detalhe: b
             "Correct anatomy with two arms or wings each, mouths shut."
         )
     movimento = (
-        f"{acao} The action happens clearly and repeatedly: the arms and hands move, the tools "
-        "work, the body leans into the task. The camera is static, the background does not "
-        "change, every character keeps the same design."
+        f"{acao} Slow, small and precise movements of the arms and hands. Whatever is held keeps "
+        f"its shape and size and stays in the hands. Everyone stays in the same place. {PARADO}"
     )
     return quadro, movimento
 
 
-def respiro(
-    estado: Estado, plano: dict, presentes: list, cenario: str = "", indice: int = 0,
-    base: dict | None = None,
-) -> Tomada:
-    """
-    Um plano sem fala do `improviso`: o que se vê até a próxima fala chegar.
+def _abertura(estado: Estado, orador: str, outros: list, poses: dict) -> str:
+    """O começo do pedido de movimento de quem fala trabalhando."""
+    frases = [FALA_TRABALHANDO.format(quem=estado.elenco[orador])]
+    frases += [
+        OUVINTE.format(quem=estado.elenco[p])
+        for p in outros
+        if not _SENTADO.search(str(poses.get(p) or ""))  # sentado de costas não vira
+    ]
+    return " ".join(frases)
 
-    `base` é a pose de cada um na cena: o plano a mantém (senão a cliente some da cadeira) e
-    soma o gesto pequeno que o improviso inventou.
+
+def _quem_aparece_junto(orador: str, outros: list, poses: dict) -> list:
     """
-    poses = plano.get("poses") or {}
-    base = base or {}
-    o_que = str(plano.get("o_que") or "").rstrip(". ")
-    movimento = str(plano.get("movimento") or "").rstrip(". ")
-    camera = CAMERAS_DE_RESPIRO[indice % len(CAMERAS_DE_RESPIRO)]
-    for ident in presentes:
-        estado.lado(ident)
-    estado.lugar = cenario
-    visiveis = [p for p in presentes if p in poses] or list(presentes)
-    if any(_NO_OUTRO.search(str(t)) for t in poses.values()):
-        visiveis += [p for p in presentes if p not in visiveis]
-    posturas = {
-        p: ", and now ".join(str(t).rstrip(". ") for t in (base.get(p), poses.get(p)) if t)
-        for p in visiveis
-    }
-    if plano.get("tipo") == "objeto" or not visiveis:
-        estado.ultimo = "objeto"
-        return Tomada(
-            "objeto", "", [],
-            "Close detail shot inside the room, no characters, no people, no animals, no hands: "
-            f"{o_que}. Shallow depth of field. Plain objects and blank labels, no lettering.",
-            f"Calm detail shot. {PARADO}", camera=camera, anima=False,
-        )
-    if plano.get("tipo") == "reacao":
-        # reage quem o plano cita primeiro, e só a posição de sentado vem junto: a de quem
-        # trabalha desenhava uma segunda vassoura ou uma capa sem cliente
-        ouvinte = next((p for p in poses if p in visiveis), visiveis[0])
-        onde, olhar, _ = estado.lado(ouvinte)
-        if not str(base.get(ouvinte) or "").startswith("sitting"):
-            posturas[ouvinte] = str(poses.get(ouvinte) or "").rstrip(". ")
-        estado.ultimo = "reacao"
-        return Tomada(
-            "reacao", "", [ouvinte],
-            f"Reaction shot, medium close-up of {_quem(estado, ouvinte, 1)}, "
-            f"{_sem_espelho(posturas[ouvinte])}, {onde}, {olhar}, mouth closed. "
-            f"{SOZINHO} {SO_ELES}",
-            f"The character ({estado.elenco[ouvinte]}) reacts in silence with the mouth closed, "
-            f"blinks, the expression changes. {movimento or o_que}. {PARADO}",
-            camera=camera,
-        )
-    tipo = "detalhe" if plano.get("tipo") == "detalhe" else "acao"
-    estado.ultimo = tipo
-    quadro, _ = _trabalho(estado, visiveis, f"{o_que}.", posturas, tipo == "detalhe")
-    _, mexe = _trabalho(estado, visiveis, f"{movimento or o_que}.", posturas, tipo == "detalhe")
-    if tipo == "detalhe" and len(visiveis) == 1:  # "perto das mãos" de um só virava mão de gente
-        quadro = (
-            f"Medium close-up of {_quem(estado, visiveis[0], 1)}, {posturas[visiveis[0]]}. "
-            f"{SOZINHO}"
-        )
-    return Tomada(
-        tipo, "", visiveis, f"{quadro} {SO_ELES}", f"{mexe} Nobody talks, mouths closed.",
-        camera=camera,
+    Quem entra no plano de quem fala trabalhando: sai quem só ouve em pé.
+
+    O modelo de fala virava a cabeça dele, às vezes com outra cara. Se o ofício é nele, fica.
+    """
+    feito = str(poses.get(orador) or "")
+    if _NO_CORPO.search(feito) or _NO_OUTRO.search(feito):
+        return outros
+    return [p for p in outros if not _DE_PE.search(str(poses.get(p) or ""))]
+
+
+def _sozinho_trabalhando(estado: Estado, orador: str, poses: dict) -> tuple:
+    """Os pedidos de quem fala trabalhando sem mais ninguém no quadro."""
+    pose = _NO_LADO.sub("", _sem_espelho(str(poses.get(orador) or "").rstrip(". "))) or "working"
+    # da cintura para cima: de corpo inteiro ele saía em pé em cima do móvel do cenário
+    quadro = (
+        "Waist-up medium shot of the work in progress, the hands and what they hold in frame, the "
+        "legs out of frame. Facing the camera, in sharp focus, "
+        f"{_quem(estado, orador, 1)}, {pose}, the face clearly visible, head held up and level, "
+        f"eyes on the viewer and not down at the hands, {BOCA_FECHADA}. {SOZINHO} "
+        "Correct anatomy, two arms or wings each."
+    )
+    movimento = (
+        f"{FALA_TRABALHANDO.format(quem=estado.elenco[orador])} The character is {pose}. "
+        "Slow, small and precise movements of the arms and hands. Whatever is held keeps its "
+        f"shape and size and stays in the hands. {PARADO}"
+    )
+    return quadro, movimento
+
+
+def _trabalho_falando(estado: Estado, orador: str, outros: list, poses: dict) -> str:
+    """
+    Quem fala trabalha de frente; quem ouve aparece de costas.
+
+    Com dois rostos de frente o modelo de fala mexia a boca dos dois.
+    """
+    pose = _sem_espelho(str(poses.get(orador) or "").rstrip(". "))
+    if len(outros) == 1:
+        pose = _no_outro(pose, 2, ", the one in the foreground")
+    costas = " ".join(
+        f"In the near foreground, {_quem(estado, p, i)}, "
+        f"{'sitting in the chair' if _SENTADO.search(str(poses.get(p) or '')) else 'standing'} "
+        "with the back turned to the camera: only the back of the head and the shoulders, the "
+        "face is not visible."
+        for i, p in enumerate(outros, 2)
+    )
+    return (
+        "Over-the-shoulder medium shot of the work in progress. Facing the camera, in sharp focus, "
+        f"{_quem(estado, orador, 1)}, {pose or 'working'}, the face clearly visible, head held "
+        f"up and level, eyes on the viewer and not down at the hands, {BOCA_FECHADA}. {costas} "
+        "Each character appears exactly once, correct anatomy, two arms "
+        "or wings each."
     )
 
 
@@ -235,28 +314,54 @@ def tomada(
 ) -> Tomada:
     """O plano de um trecho de diálogo (uma fala, ou um pedaço de fala longa)."""
     poses = poses or {}
-    for ident in presentes:
-        estado.lado(ident)  # o lado é de quem entra primeiro, e não muda mais
+    estado.posicionar(presentes)
     novo_lugar = cenario != estado.lugar or not estado.ultimo
     estado.lugar = cenario
-    if acao and presentes and (abre_cena or continuacao):
-        # o ofício aparece: a cena abre nele, e a fala longa corta para as mãos
-        detalhe = continuacao or (not novo_lugar and estado.aberturas % 2 == 1)
-        estado.aberturas += 1 if abre_cena else 0
+    if abre_cena:
+        estado.deve_acao = bool(acao)
+        estado.abriu = orador
+    ave = bool(orador) and bool(_AVE.search(estado.elenco[orador]))
+    if acao and presentes and not ave and (estado.deve_acao or continuacao):
+        # o ofício aparece na primeira fala que não é de ave. Mãos de perto só na narração: o
+        # desenho sempre mostra o rosto, e quem fala num plano desses ficava de boca fechada
+        detalhe = not orador and (continuacao or (not novo_lugar and estado.aberturas % 2 == 1))
+        estado.aberturas += 1 if estado.deve_acao else 0
+        estado.deve_acao = False
         tipo = "detalhe" if detalhe else "acao"
         estado.ultimo = tipo
-        visiveis = list(presentes)
+        # quem abriu a cena vem primeiro, mesmo que o ofício caia na fala seguinte
+        visiveis = sorted(presentes, key=lambda p: p != estado.abriu)
         quadro, movimento = _trabalho(estado, visiveis, acao, poses, detalhe)
-        if orador and not detalhe:  # boca de longe, sem sincronia: ao menos não fica calada
-            movimento = f"{movimento} The character ({estado.elenco[orador]}) talks while working."
+        fala = bool(orador)
+        if fala:
+            outros = [p for p in visiveis if p != orador]
+            junto = _quem_aparece_junto(orador, outros, poses)
+            if outros and not junto:
+                quadro, movimento = _sozinho_trabalhando(estado, orador, poses)
+                visiveis = [orador]
+            else:
+                movimento = f"{_abertura(estado, orador, junto, poses)} {movimento}"
+                if junto:
+                    quadro = _trabalho_falando(estado, orador, junto, poses)
+                    visiveis = [orador, *junto]
         # `Movimento: parado` no roteiro: o quadro está bom e animar só deformaria
         return Tomada(
-            tipo, orador, visiveis, quadro, movimento, camera="aproxima", anima=not parado
+            tipo, orador, visiveis, quadro, movimento, camera="aproxima", boca=fala,
+            anima=not parado,
         )
     tipo = _escolher(estado, orador, presentes, texto, continuacao, novo_lugar)
     outros = [p for p in presentes if p != orador]
-    if tipo in ("medio", "baixo") and outros and _NO_OUTRO.search(str(poses.get(orador) or "")):
-        tipo = "ombro"  # quem age sobre o outro não pode aparecer sozinho
+    feito = str(poses.get(orador) or "")
+    if tipo in ("medio", "baixo") and outros and (_NO_OUTRO.search(feito) or _NO_CORPO.search(feito)):
+        tipo = "ombro"  # quem age sobre o outro não pode aparecer sozinho: mexia em si mesmo
+    if tipo == "ombro" and _NO_CORPO.search(str(poses.get(orador) or "")):
+        estado.ultimo = "acao"
+        _quadro, movimento = _trabalho(estado, list(presentes), acao, poses, False)
+        movimento = f"{_abertura(estado, orador, outros, poses)} {movimento}"
+        return Tomada(
+            "acao", orador, [orador, *outros], _trabalho_falando(estado, orador, outros, poses),
+            movimento, camera="aproxima", boca=True, anima=not parado,
+        )
     estado.ultimo = tipo
 
     if tipo == "geral" and not presentes:  # narração sobre o lugar vazio
@@ -303,7 +408,28 @@ def tomada(
     visiveis = [orador]
     camera = ""
     pose = _sem_espelho(str(poses.get(orador) or "").rstrip(". "))
+    if tipo == "close" and (_NO_OUTRO.search(pose) or _NO_CORPO.search(pose)):
+        pose = ""  # no close só há quem fala: "jogando a capa nela" vestia a capa nele
     ocupado = f" {pose}," if pose else ""
+    if ave and tipo in ("medio", "baixo"):
+        # do peito para cima e sem citar a cadeira: "sentada" + um lado da tela desenhava outra
+        capa = (  # "wearing a cape" deixava a barra esgarçada, com pena atravessando
+            " wrapped from the neck down in a plain white hairdressing cape that hides the whole "
+            "body and both wings,"
+            if _DE_CAPA.search(pose) else ""
+        )
+        angulo = (
+            f"Low angle medium close-up, camera below looking up at {_quem(estado, orador, 1)},"
+            if tipo == "baixo"
+            else f"Medium close-up, three-quarter view of {_quem(estado, orador, 1)},"
+        )
+        quadro = (
+            f"{angulo} from the chest up, face large in the frame,{capa} {olhar}, {BOCA_FECHADA}, "
+            f"wings folded, no hands, the room softly out of focus behind. {SOZINHO}"
+        )
+        return Tomada(
+            tipo, orador, [orador], quadro, _falando(estado, orador), "desliza", boca=True
+        )
     if tipo == "ombro":
         ouvinte = outros[0]
         visiveis.append(ouvinte)
@@ -318,19 +444,25 @@ def tomada(
     elif tipo == "close":
         quadro = (
             f"Tight close-up on the face of {_quem(estado, orador, 1)}, face large and centered, {olhar}, strong "
-            f"expression in the eyes, {BOCA_SELADA}, shallow depth of field. {SOZINHO}"
+            f"expression in the eyes, {BOCA_FECHADA if ave else BOCA_SELADA}, shallow depth of "
+            f"field. {SOZINHO}"
         )
         camera = "aproxima"
     elif tipo == "baixo":
+        # com as pernas no quadro ele saía em pé em cima da cadeira, ou com duas vassouras
         quadro = (
-            f"Low angle shot, camera below looking up at {_quem(estado, orador, 1)}, from the "
-            f"knees up,{ocupado} {onde}, {olhar}, confident pose, {BOCA_FECHADA}. {SOZINHO}"
+            f"Low angle medium shot, camera below looking up at {_quem(estado, orador, 1)}, "
+            f"{CINTURA},{ocupado} {onde}, {olhar}, confident pose, {BOCA_FECHADA}. {SOZINHO}"
         )
         camera = "desliza"
     else:
+        gestos = (
+            "wings folded calmly at the sides, no hands" if _AVE.search(estado.elenco[orador])
+            else "expressive hands"
+        )
         quadro = (
-            f"Medium shot from the waist up, three-quarter view of {_quem(estado, orador, 1)}, "
-            f"{ocupado} {onde}, {olhar}, {BOCA_FECHADA}, expressive hands. {SOZINHO}"
+            f"Medium shot, three-quarter view of {_quem(estado, orador, 1)}, {CINTURA},"
+            f"{ocupado} {onde}, {olhar}, {BOCA_FECHADA}, {gestos}. {SOZINHO}"
         )
         camera = "desliza"
     return Tomada(

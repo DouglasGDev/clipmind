@@ -10,15 +10,21 @@
     <link rel="stylesheet" href="/static/tema.css">
 </head>
 <body class="editor-body">
-    <header class="ed-topbar">
-        <div class="brand">
-            <span class="brand-mark" data-ic="logo"></span>
-            <div>
-                <h1>ClipMind</h1>
-                <p>Editor profissional</p>
-            </div>
+    <header class="nav">
+        <a class="marca" href="/"><span data-ic="logo"></span>ClipMind</a>
+        <nav class="nav-links">
+            <a href="/">Início</a>
+            <a href="/series">Séries</a>
+            <a href="/editor" class="ativo">Editor</a>
+            <a href="/ferramentas">Ferramentas</a>
+        </nav>
+        <div class="nav-status">
+            <button id="ai-status" class="status checking" type="button" title="Verificar LM Studio">Verificando IA...</button>
         </div>
+    </header>
 
+    <div class="faixa ed-faixa">
+        <h1>Editor</h1>
         <div class="project-switcher">
             <button id="toggle-media" class="btn btn-small btn-ghost" type="button">Mídia</button>
             <select id="project-select" aria-label="Projeto ativo"></select>
@@ -26,18 +32,7 @@
             <button id="new-project-btn" class="btn btn-small" type="button">Novo projeto</button>
             <span id="project-meta" class="project-meta"></span>
         </div>
-
-        <nav class="nav-links">
-            <a href="/">Início</a>
-            <a href="/series">Séries</a>
-            <a href="/editor" class="ativo">Editor</a>
-            <a href="/ferramentas">Ferramentas</a>
-        </nav>
-
-        <div class="topbar-actions">
-            <button id="ai-status" class="status checking" type="button" title="Verificar LM Studio">Verificando IA...</button>
-        </div>
-    </header>
+    </div>
 
     <main class="ed-shell">
         <aside class="ed-left panel" id="media-panel">

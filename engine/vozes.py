@@ -16,12 +16,14 @@ O identificador é `motor:nome`; um nome sem prefixo é do Piper.
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import unicodedata
 import tempfile
 import wave
 from pathlib import Path
@@ -42,8 +44,9 @@ TOM_MAX = 8.0
 RITMO_MIN, RITMO_MAX = 0.7, 1.4
 # Ordem de preferência na hora de escolher voz para um personagem novo.
 _PREFERENCIA = (
-    "piper:pt_BR-helena-medium", "kokoro:pf_dora", "kokoro:pm_alex", "piper:pt_BR-cadu-medium", "piper:pt_BR-jeff-medium",
-    "kokoro:pm_santa", "piper:pt_BR-faber-medium",
+    # as brasileiras do Piper primeiro: as do Kokoro soam a Portugal
+    "piper:pt_BR-helena-medium", "piper:pt_BR-cadu-medium", "piper:pt_BR-jeff-medium",
+    "piper:pt_BR-faber-medium", "kokoro:pm_alex", "kokoro:pm_santa", "kokoro:pf_dora",
 )
 
 _KOKORO: Any = None
@@ -102,6 +105,181 @@ def _kokoro_instalado() -> bool:
     return True
 
 
+# ------------------------------------------------------------ Chatterbox pt-BR
+# Voz `cb:<nome>`: um modelo feito para o português do Brasil que copia o timbre de uma
+# referência. Para `cb:<voz do Piper>` a referência nasce da própria Piper, uma vez só.
+
+_WORKER_CB = Path(__file__).with_name("chatterbox_worker.py")
+_PESOS_CB = (
+    "t3_pt_br.safetensors", "s3gen_v3.safetensors", "ve.safetensors",
+    "grapheme_mtl_merged_expanded_v1.json",
+)
+REFERENCIA_CB = (
+    "Oi, gente, tudo bem? Senta aí que eu já te conto. Hoje o dia tá corrido, viu? Mas pode "
+    "deixar, que a conversa aqui é boa, o corte sai caprichado e o café é de graça."
+)
+SEMELHANCA_MINIMA = 0.9  # abaixo disso o modelo enrolou ou inventou palavras: tenta de novo
+TENTATIVAS_CB = 4
+# o transcritor escreve no formal o que se fala no coloquial
+_FALADO = (
+    ("ta", "esta"), ("to", "estou"), ("tao", "estao"), ("tava", "estava"), ("pra", "para"),
+    ("pro", "para o"), ("ce", "voce"), ("perai", "espera ai"), ("vamo", "vamos"),
+)
+
+
+def python_chatterbox() -> Path:
+    escolhido = os.environ.get("CLIPMIND_CHATTERBOX_PYTHON")
+    if escolhido:
+        return Path(escolhido)
+    interno = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    return comfy.pasta() / ".venv-chatterbox" / interno
+
+
+def dir_chatterbox() -> Path:
+    return Path(os.environ.get("CLIPMIND_CHATTERBOX_MODELOS")
+                or comfy.pasta() / "models" / "chatterbox-ptbr")
+
+
+def chatterbox_instalado() -> bool:
+    return python_chatterbox().is_file() and all((dir_chatterbox() / a).is_file() for a in _PESOS_CB)
+
+
+def _referencia_cb(nome: str) -> Path:
+    """O áudio cujo timbre a voz `cb:<nome>` copia."""
+    destino = dir_criadas() / f"cb-{nome}.wav"
+    if destino.is_file():
+        return destino
+    if not (pl.DIR_VOZES / f"{nome}.onnx").is_file():
+        raise VozError(f"A voz gravada {nome!r} não está mais em {dir_criadas()}.")
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    pl.sintetizar(REFERENCIA_CB, destino, voz=nome)
+    return destino
+
+
+def _gravadas_cb() -> list[dict]:
+    """As vozes copiadas de uma gravação enviada, que o Chatterbox repete."""
+    saida = []
+    for arquivo in sorted(dir_criadas().glob("cb-*.json")):
+        try:
+            ficha = json.loads(arquivo.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if arquivo.with_suffix(".wav").is_file():
+            saida.append({"id": f"cb:{arquivo.stem[3:]}", "genero": ficha.get("genero") or "",
+                          "descricao": ficha.get("descricao", "")})
+    return saida
+
+
+def _parecida(pedido: str, ouvido: str) -> float:
+    """De 0 a 1: quanto o que o transcritor entendeu bate com o que era para falar."""
+    def chapar(texto: str) -> str:
+        texto = unicodedata.normalize("NFKD", texto.lower()).encode("ascii", "ignore").decode()
+        texto = " ".join(re.sub(r"[^a-z0-9]+", " ", texto).split())
+        for curto, longo in _FALADO:
+            texto = re.sub(rf"\b{curto}\b", longo, texto)
+        return texto
+
+    return difflib.SequenceMatcher(None, chapar(pedido), chapar(ouvido), autojunk=False).ratio()
+
+
+def _nota(audio: Path, texto: str) -> float:
+    if not WHISPER.is_file():
+        return 1.0
+    with wave.open(str(audio), "rb") as wav:
+        segundos = wav.getnframes() / wav.getframerate()
+    try:
+        nota = _parecida(texto, transcrever(audio))
+    except VozError:
+        return SEMELHANCA_MINIMA  # sem conferência a fala vale; não derruba a produção
+    # fala arrastada demais é sinal de resmungo inventado no meio ou no fim
+    return nota * 0.5 if segundos > len(texto) / 7 + 1.5 else nota
+
+
+def _aparar(destino: Path) -> None:
+    """O modelo deixa estalos soltos antes ou depois da fala: um toco isolado sai."""
+    import numpy as np
+
+    with wave.open(str(destino), "rb") as wav:
+        formato, bruto = wav.getparams(), wav.readframes(wav.getnframes())
+    if formato.sampwidth != 2 or formato.nchannels != 1:
+        return
+    dados = np.frombuffer(bruto, dtype=np.int16)
+    janela = max(1, formato.framerate // 100)  # 10 ms
+    n = len(dados) // janela
+    if not n:
+        return
+    picos = np.abs(dados[: n * janela].astype(np.int32)).reshape(n, janela).max(axis=1)
+    blocos: list[list[int]] = []
+    for i in np.flatnonzero(picos > 32767 * 10 ** (SILENCIO_DENTRO_DB / 20)):
+        if blocos and i - blocos[-1][1] < 25:
+            blocos[-1][1] = int(i)
+        else:
+            blocos.append([int(i), int(i)])
+    if not blocos:
+        return
+    while len(blocos) > 1 and blocos[-1][1] - blocos[-1][0] < 30:
+        blocos.pop()
+    while len(blocos) > 1 and blocos[0][1] - blocos[0][0] < 30:
+        blocos.pop(0)
+    de, ate = max(0, blocos[0][0] - 5) * janela, (blocos[-1][1] + 12) * janela
+    with wave.open(str(destino), "wb") as wav:
+        wav.setparams(formato)
+        wav.writeframes(dados[de:ate].tobytes())
+
+
+def _falar_cb(
+    pedidos: list[dict], falas: dict[int, tuple[str, Path]],
+    avisar: Callable[[str], None] = lambda _t: None,
+) -> None:
+    """
+    As falas `cb:` num só carregamento do modelo. O que sai torto é gerado de novo com
+    outra semente, e fica a versão que o transcritor mais entendeu.
+    """
+    if not chatterbox_instalado():
+        raise VozError(
+            f"O Chatterbox não está instalado: espero {python_chatterbox()} e o modelo em "
+            f"{dir_chatterbox()}."
+        )
+    melhores: dict[int, float] = {}
+    faltam = list(falas)
+    with tempfile.TemporaryDirectory(prefix="clipmind_voz_") as pasta:
+        for rodada in range(TENTATIVAS_CB):
+            itens = []
+            for i in faltam:
+                texto, _destino = falas[i]
+                ident = normalizar_id(pedidos[i]["voz"])
+                semente = int(hashlib.sha256(f"{ident}|{texto}".encode()).hexdigest()[:8], 16)
+                itens.append({
+                    "texto": texto, "saida": str(Path(pasta) / f"{i}_{rodada}.wav"),
+                    "referencia": str(_referencia_cb(ident.partition(":")[2])),
+                    "semente": semente + rodada,
+                })
+            if rodada:
+                avisar(f"refazendo {len(itens)} fala(s) que saíram tortas")
+            _rodar_motor(
+                python_chatterbox(), _WORKER_CB, {"modelo": str(dir_chatterbox()), "itens": itens},
+                "Chatterbox", avisar, {"MIOPEN_FIND_MODE": "FAST", "HF_HUB_OFFLINE": "1"},
+            )
+            tortas = []
+            for i, item in zip(faltam, itens):
+                texto, destino = falas[i]
+                pedido = pedidos[i]
+                pronta = Path(item["saida"]).with_suffix(".ok.wav")
+                aparada = Path(item["saida"])
+                _aparar(aparada)
+                _acabar_qwen(aparada, pronta, pedido.get("tom", 0.0), pedido.get("ritmo", 1.0))
+                acertar_pausas(pronta)
+                nota = _nota(pronta, texto)
+                if nota > melhores.get(i, -1.0):
+                    melhores[i] = nota
+                    shutil.copyfile(pronta, destino)
+                if nota < SEMELHANCA_MINIMA:
+                    tortas.append(i)
+            faltam = tortas
+            if not faltam:
+                break
+
+
 # ------------------------------------------------------------ Qwen3-TTS
 
 def python_qwen() -> Path:
@@ -153,6 +331,8 @@ def criadas() -> list[dict]:
         return []
     saida = []
     for arquivo in sorted(dir_criadas().glob("*.json")):
+        if arquivo.stem.startswith("cb-"):
+            continue
         try:
             ficha = _ficha_da_voz(arquivo.stem)
         except VozError:
@@ -164,32 +344,27 @@ def criadas() -> list[dict]:
     return saida
 
 
-def _rodar_qwen(
-    tarefa: str, itens: list[dict], avisar: Callable[[str], None] = lambda _t: None,
+def _rodar_motor(
+    python: Path, worker: Path, corpo: dict, nome: str,
+    avisar: Callable[[str], None] = lambda _t: None, extra: Optional[dict] = None,
 ) -> None:
     """Carrega o modelo uma vez, gera todos os itens e sai, devolvendo a placa."""
-    if not qwen_instalado():
-        raise VozError(
-            f"O Qwen3-TTS não está instalado: espero {python_qwen()} e os modelos em {dir_qwen()}."
-        )
     if comfy.no_ar():
         comfy.liberar()
-    modelo = QWEN_CRIAR if tarefa == "desenhar" else QWEN_REPETIR
     ambiente = {
         **os.environ, "PYTHONUTF8": "1", "TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL": "1",
+        **(extra or {}),
     }
     # sem o banco do MIOpen em disco, cada execução re-sintoniza as convoluções do zero
     ambiente.setdefault("MIOPEN_USER_DB_PATH", str(comfy.pasta() / ".miopen"))
+    total = len(corpo["itens"])
     with tempfile.TemporaryDirectory(prefix="clipmind_voz_") as pasta:
         pedido = Path(pasta) / "pedido.json"
-        pedido.write_text(json.dumps(
-            {"tarefa": tarefa, "modelo": str(dir_qwen() / modelo), "itens": itens},
-            ensure_ascii=False,
-        ), encoding="utf-8")
+        pedido.write_text(json.dumps(corpo, ensure_ascii=False), encoding="utf-8")
         registro = Path(pasta) / "erros.log"
         with registro.open("w", encoding="utf-8") as erros:
             processo = subprocess.Popen(
-                [str(python_qwen()), str(_WORKER), str(pedido)], stdout=subprocess.PIPE,
+                [str(python), str(worker), str(pedido)], stdout=subprocess.PIPE,
                 stderr=erros, stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
                 errors="replace", env=ambiente,
             )
@@ -198,7 +373,7 @@ def _rodar_qwen(
                 for linha in processo.stdout:
                     if linha.startswith("feito "):
                         feitos += 1
-                        avisar(f"voz {feitos}/{len(itens)}")
+                        avisar(f"voz {feitos}/{total}")
                     comfy.conferir_cancelamento()
                 codigo = processo.wait()
             finally:
@@ -206,7 +381,22 @@ def _rodar_qwen(
                     processo.kill()
         if codigo != 0:
             detalhe = registro.read_text(encoding="utf-8", errors="replace").strip()[-600:]
-            raise VozError(f"O Qwen3-TTS falhou (código {codigo}): {detalhe}")
+            raise VozError(f"O {nome} falhou (código {codigo}): {detalhe}")
+
+
+def _rodar_qwen(
+    tarefa: str, itens: list[dict], avisar: Callable[[str], None] = lambda _t: None,
+) -> None:
+    if not qwen_instalado():
+        raise VozError(
+            f"O Qwen3-TTS não está instalado: espero {python_qwen()} e os modelos em {dir_qwen()}."
+        )
+    modelo = QWEN_CRIAR if tarefa == "desenhar" else QWEN_REPETIR
+    _rodar_motor(
+        python_qwen(), _WORKER,
+        {"tarefa": tarefa, "modelo": str(dir_qwen() / modelo), "itens": itens},
+        "Qwen3-TTS", avisar,
+    )
 
 
 def desenhar_voz(
@@ -243,13 +433,16 @@ def transcrever(wav: Path) -> str:
     if not WHISPER.is_file():
         raise VozError(f"Falta o modelo de transcrição em {WHISPER}.")
     # o filtro não aceita "C:" no caminho do modelo: roda na pasta dele
-    r = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-v", "error", "-i", str(Path(wav).resolve()), "-af",
-         f"aresample=16000,whisper=model={WHISPER.name}:language=pt:queue=30:use_gpu=false"
-         ":destination=-:format=text", "-f", "null", "-"],
-        cwd=str(WHISPER.parent), capture_output=True, text=True, encoding="utf-8",
-        errors="replace",
-    )
+    for _ in range(2):  # o filtro às vezes cai sem dizer nada e passa na segunda
+        r = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-v", "error", "-i", str(Path(wav).resolve()), "-af",
+             f"aresample=16000,whisper=model={WHISPER.name}:language=pt:queue=30:use_gpu=false"
+             ":destination=-:format=text", "-f", "null", "-"],
+            cwd=str(WHISPER.parent), capture_output=True, text=True, encoding="utf-8",
+            errors="replace",
+        )
+        if r.returncode == 0:
+            break
     if r.returncode != 0:
         raise VozError("Não consegui transcrever a gravação: " + (r.stderr or "").strip()[-200:])
     return " ".join(r.stdout.split())
@@ -261,8 +454,9 @@ def gravar_voz(nome: str, conteudo: bytes, genero: str = "", descricao: str = ""
 
     Só o começo conta (até `GRAVACAO_MAX` s); o silêncio das pontas sai.
     """
-    if not qwen_instalado():
-        raise VozError("Para copiar uma voz é preciso o Qwen3-TTS instalado.")
+    natural = chatterbox_instalado()
+    if not natural and not qwen_instalado():
+        raise VozError("Para copiar uma voz é preciso o Chatterbox ou o Qwen3-TTS instalado.")
     nome = re.sub(r"[^a-z0-9_-]+", "-", str(nome).lower()).strip("-")
     if not nome or not conteudo:
         raise VozError("Envie um arquivo de áudio com a fala.")
@@ -287,14 +481,15 @@ def gravar_voz(nome: str, conteudo: bytes, genero: str = "", descricao: str = ""
         texto = transcrever(limpo)
         if not texto:
             raise VozError("Não entendi nenhuma fala nessa gravação.")
-        destino = dir_criadas() / f"{nome}.wav"
+        # o Chatterbox fala com o sotaque do Brasil: é o preferido para copiar
+        destino = dir_criadas() / (f"cb-{nome}.wav" if natural else f"{nome}.wav")
         destino.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(limpo, destino)
     destino.with_suffix(".json").write_text(json.dumps(
         {"descricao": descricao or "gravação enviada", "genero": genero, "texto": texto,
          "origem": "gravação"}, ensure_ascii=False, indent=2,
     ), encoding="utf-8")
-    return f"qwen:{nome}"
+    return f"cb:{nome}" if natural else f"qwen:{nome}"
 
 
 def catalogo() -> list[dict]:
@@ -307,7 +502,12 @@ def catalogo() -> list[dict]:
     if _kokoro_instalado():
         vozes += [{"id": f"kokoro:{nome}", "genero": g} for nome, g in KOKORO_PT.items()]
     ordem = {voz: i for i, voz in enumerate(_PREFERENCIA)}
-    return criadas() + sorted(vozes, key=lambda v: ordem.get(v["id"], len(ordem)))
+    vozes.sort(key=lambda v: ordem.get(v["id"], len(ordem)))
+    if chatterbox_instalado():
+        naturais = [{"id": f"cb:{v['id'][6:]}", "genero": v["genero"]}
+                    for v in vozes if v["id"].startswith("piper:")]
+        vozes += _gravadas_cb() + naturais
+    return criadas() + vozes
 
 
 def normalizar_id(voz: str) -> str:
@@ -334,11 +534,15 @@ def sortear(usadas: list[tuple[str, float]], genero: str = "") -> tuple[str, flo
     Primeiro as vozes livres do gênero pedido; acabaram, repete uma com outro tom.
     """
     # voz criada é de quem a pediu: nunca é sorteada para outro personagem
-    disponiveis = [v for v in catalogo() if not v["id"].startswith("qwen:")]
+    disponiveis = [v for v in catalogo() if not v["id"].startswith(("qwen:", "cb:"))]
     if not disponiveis:
         raise VozError("Nenhuma voz instalada em models/piper ou models/kokoro.")
     do_genero = [v["id"] for v in disponiveis if not genero or v["genero"] == genero]
     candidatas = do_genero or [v["id"] for v in disponiveis]
+    brasileiras = [v for v in candidatas if v.startswith("piper:")]
+    # as do Kokoro soam a Portugal: melhor repetir uma brasileira com outro tom
+    if brasileiras and (genero == "f" or len(brasileiras) > 1):
+        candidatas = brasileiras
     # Sem voz do gênero pedido, o tom aproxima: mais agudo para "f", mais grave para "m".
     base = 0.0 if do_genero else (4.0 if genero == "f" else -3.0)
     ocupadas = {voz for voz, _ in usadas}
@@ -402,6 +606,97 @@ def _conferir(texto: str, tom: float, ritmo: float) -> str:
     return limpo
 
 
+# cada voz grava um silêncio de um tamanho nas pontas e entre as frases: com tudo igual,
+# a conversa anda no mesmo compasso (o intervalo entre falas é só o da montagem)
+SILENCIO_DB = -45.0  # nas pontas
+SILENCIO_DENTRO_DB = -38.0  # no meio da fala, um chiado baixo já soa como parada
+PONTA_INICIO, PONTA_FIM, PAUSA_DENTRO = 0.03, 0.06, 0.09
+PAUSA_QUE_SEPARA = 0.25  # entre duas frases que se fundiriam numa só
+
+
+# ponto no meio da fala faz a voz fechar a frase, parar e recomeçar; a pergunta fica, pela entonação
+_FIM_NO_MEIO = re.compile(r"(?<=\w)(?:\.{1,3}|!|…)(?=\s+\S)")
+
+
+def _funde(antes: str, depois: str) -> bool:
+    """O mesmo som dos dois lados do ponto ("já é. É o") vira um só quando emendado."""
+    a, d = (unicodedata.normalize("NFD", c.lower())[:1] for c in (antes, depois))
+    return a == d and a in set("aeiou")
+
+
+def _tem_fusao(texto: str) -> bool:
+    return any(
+        _funde(texto[m.start() - 1], texto[m.end():].lstrip()[:1])
+        for m in _FIM_NO_MEIO.finditer(texto)
+    )
+
+
+def _corrido(texto: str) -> str:
+    """
+    O texto como é falado: sem parar a cada frase, a não ser onde as duas virariam uma
+    palavra só. A legenda continua com o original.
+    """
+    return _FIM_NO_MEIO.sub(
+        lambda m: m.group() if _funde(texto[m.start() - 1], texto[m.end():].lstrip()[:1]) else ",",
+        texto,
+    )
+
+
+def acertar_pausas(
+    destino: Path, palavras: Optional[list[dict]] = None, pausa: float = PAUSA_DENTRO,
+) -> Optional[list[dict]]:
+    """Encurta o silêncio que sobra no WAV e devolve o tempo das palavras já corrigido."""
+    import numpy as np
+
+    with wave.open(str(destino), "rb") as wav:
+        formato = wav.getparams()
+        bruto = wav.readframes(formato.nframes)
+    if formato.sampwidth != 2:
+        return palavras
+    amostras = np.frombuffer(bruto, dtype=np.int16).reshape(-1, formato.nchannels)
+    taxa = formato.framerate
+    janela = max(1, taxa // 100)
+    n = len(amostras) // janela
+    if not n:
+        return palavras
+    picos = np.abs(amostras[: n * janela].astype(np.int32)).reshape(n, -1).max(axis=1)
+    com_som = np.flatnonzero(picos > 32767 * 10 ** (SILENCIO_DB / 20))
+    if not com_som.size:
+        return palavras
+
+    cortes: list[tuple[int, int]] = []  # (de, até) em amostras
+    fortes = np.flatnonzero(picos > 32767 * 10 ** (SILENCIO_DENTRO_DB / 20))
+    comeco = int(com_som[0]) * janela - int(PONTA_INICIO * taxa)
+    if comeco > 0:
+        cortes.append((0, comeco))
+    maximo = int(pausa * taxa)
+    for antes, depois in zip(fortes, fortes[1:]):
+        de, ate = (int(antes) + 1) * janela, int(depois) * janela
+        if ate - de > maximo:  # tira o meio e deixa as bordas, para não estalar
+            cortes.append((de + maximo // 2, ate - (maximo - maximo // 2)))
+    fim = (int(com_som[-1]) + 1) * janela + int(PONTA_FIM * taxa)
+    if fim < len(amostras):
+        cortes.append((fim, len(amostras)))
+    if not cortes:
+        return palavras
+
+    manter = np.ones(len(amostras), dtype=bool)
+    for de, ate in cortes:
+        manter[de:ate] = False
+    with wave.open(str(destino), "wb") as wav:
+        wav.setparams(formato)
+        wav.writeframes(amostras[manter].tobytes())
+
+    def depois_do_corte(t: float) -> float:
+        fora = sum(max(0.0, min(t * taxa, ate) - de) for de, ate in cortes)
+        return round(t - fora / taxa, 3)
+
+    if not palavras:
+        return palavras
+    return [{**p, "inicio": depois_do_corte(p["inicio"]), "fim": depois_do_corte(p["fim"])}
+            for p in palavras]
+
+
 def _medir(destino: Path, texto: str, palavras: Optional[list[dict]]) -> dict:
     with wave.open(str(destino), "rb") as wav:
         taxa, quadros = wav.getframerate(), wav.getnframes()
@@ -439,6 +734,10 @@ def _chave_da_fala(pedido: dict) -> str:
     partes = [pedido["texto"], ident, float(pedido.get("tom", 0.0)), float(pedido.get("ritmo", 1.0))]
     if ident.startswith("qwen:"):
         partes.append(hashlib.sha256(referencia(ident).read_bytes()).hexdigest())
+    elif ident.startswith("cb:"):
+        partes.append(hashlib.sha256(_referencia_cb(ident[3:]).read_bytes()).hexdigest())
+    elif _tem_fusao(pedido["texto"]):
+        partes.append("com pausa")
     return hashlib.sha256(json.dumps(partes, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
@@ -497,6 +796,17 @@ def sintetizar_lote(
             })
         _rodar_qwen("falar", itens, avisar)
 
+    naturais: dict[int, tuple[str, Path]] = {}
+    for i, pedido in enumerate(pedidos):
+        if i in guardadas or not normalizar_id(pedido.get("voz", "")).startswith("cb:"):
+            continue
+        texto = _conferir(pedido["texto"], pedido.get("tom", 0.0), pedido.get("ritmo", 1.0))
+        destino = Path(pedido["destino"])
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        naturais[i] = (texto, destino)
+    if naturais:
+        _falar_cb(pedidos, naturais, avisar)
+
     saida = []
     for i, pedido in enumerate(pedidos):
         if i in guardadas:
@@ -506,6 +816,10 @@ def sintetizar_lote(
             texto, destino, cru = criados[i]
             _acabar_qwen(cru, destino, pedido.get("tom", 0.0), pedido.get("ritmo", 1.0))
             cru.unlink(missing_ok=True)
+            acertar_pausas(destino)
+            pronta = _medir(destino, texto, None)
+        elif i in naturais:
+            texto, destino = naturais[i]
             pronta = _medir(destino, texto, None)
         else:
             pronta = sintetizar(
@@ -544,7 +858,7 @@ def sintetizar(
     """WAV da fala na voz do personagem, com a duração e o tempo de cada palavra."""
     ident = normalizar_id(voz)
     motor, _, nome = ident.partition(":")
-    if motor == "qwen":
+    if motor in ("qwen", "cb"):
         return sintetizar_lote(
             [{"texto": texto, "destino": destino, "voz": ident, "tom": tom, "ritmo": ritmo}]
         )[0]
@@ -555,13 +869,18 @@ def sintetizar(
 
     palavras: Optional[list[dict]] = None
     if motor == "piper":
-        palavras = pl.sintetizar(limpo, cru, voz=nome, ritmo=ritmo)["palavras"]
+        palavras = pl.sintetizar(_corrido(limpo), cru, voz=nome, ritmo=ritmo)["palavras"]
+        escritas = pl._limpar_texto(limpo).split()
+        if len(escritas) == len(palavras):
+            palavras = [{**p, "texto": e} for p, e in zip(palavras, escritas)]
     elif motor == "kokoro":
-        _kokoro(limpo, cru, nome, ritmo)
+        _kokoro(_corrido(limpo), cru, nome, ritmo)
     else:
-        raise VozError(f"Motor de voz desconhecido: {motor!r} (use qwen, piper ou kokoro).")
+        raise VozError(f"Motor de voz desconhecido: {motor!r} (use cb, qwen, piper ou kokoro).")
 
     if tom:
         _mudar_tom(cru, destino, tom)
         cru.unlink(missing_ok=True)
+    pausa = PAUSA_QUE_SEPARA if _tem_fusao(limpo) else PAUSA_DENTRO
+    palavras = acertar_pausas(destino, palavras, pausa)
     return _medir(destino, limpo, palavras)

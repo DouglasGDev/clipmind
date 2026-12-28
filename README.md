@@ -22,10 +22,10 @@ animação e montagem, rodando na sua máquina.
 ```mermaid
 flowchart LR
     A[Ideia] --> B[Roteiro<br/>LLM local]
-    B --> C[Vozes<br/>Piper · Kokoro · Qwen3-TTS]
+    B --> C[Vozes<br/>Chatterbox · Piper · Kokoro · Qwen3-TTS]
     C --> D[Decupagem<br/>planos de câmera]
     D --> E[Quadros<br/>FLUX.2 klein]
-    E --> F[Movimento e boca<br/>Wan 2.2]
+    E --> F[Movimento e fala<br/>Wan 2.2 · InfiniteTalk]
     F --> G[Montagem<br/>FFmpeg + Remotion]
     G --> H[MP4<br/>−14 LUFS]
 ```
@@ -68,37 +68,40 @@ aparência e o lado da tela de um plano para o outro.
 | --- | --- |
 | Séries | ficha visual, voz e cor por personagem; cenários; memória da história; caixa de ideias |
 | Roteiro | um arquivo Markdown por episódio, editável; validação que aponta a linha do erro |
-| Direção | decupagem automática, linhas de ação (`Ação:`) e duração definida pelo usuário |
-| Voz | Piper, Kokoro e Qwen3-TTS (voz por descrição ou copiada de gravação autorizada) |
+| Direção | decupagem automática, linhas de ação (`Ação:`) e roteiro dimensionado pelo tempo escolhido |
+| Voz | Chatterbox pt-BR (fala mais natural, copia timbre), Piper, Kokoro e Qwen3-TTS (voz por descrição) |
+| Som | ambiente leve, música num rádio em cena e sons das ações (Stable Audio 3) |
 | Vídeo | FLUX.2 klein e Wan 2.2; sincronia labial pelo áudio; 1080×1920 ou 1920×1080 a 24 fps |
 | Editor | timeline multifaixa não destrutiva, undo/redo, versões, QC e chat com ferramentas |
 | Entrega | H.264 BT.709, AAC 48 kHz, −14 LUFS e −1 dBTP medidos no arquivo final |
 | Agentes | skills versionadas e servidor MCP com 21 ferramentas |
-
-## Requisitos
-
-| Componente | Necessário para |
-| --- | --- |
-| Python 3.10+, Node 22.18+, FFmpeg no PATH | tudo |
-| LM Studio ou Ollama | escrever roteiros e o chat do editor |
-| [ComfyUI](https://github.com/Comfy-Org/ComfyUI), GPU de 16 GB e os [modelos](docs/VIDEO_IA.md#modelos) | vídeo animado por IA |
-
-Testado em Windows 11 com AMD Radeon RX 9060 XT 16 GB (PyTorch ROCm). Outras placas e
-sistemas não foram testados.
 
 ## Instalação
 
 ```bash
 git clone https://github.com/DouglasGDev/clipmind
 cd clipmind
-npm install
-pip install -r requirements.txt
-pip install kokoro-onnx        # opcional: vozes Kokoro
-python -m uvicorn engine.server:app --host 127.0.0.1 --port 8000
+python -m engine.instalar          # no Windows, ou dois cliques em instalar.bat
+python -m uvicorn engine.server:app --host 127.0.0.1 --port 8765
 ```
 
-Abra `http://127.0.0.1:8000`. O servidor é de uso local e não tem autenticação: não o
-exponha na rede. Para o vídeo por IA, siga [docs/VIDEO_IA.md](docs/VIDEO_IA.md).
+O instalador lê a placa de vídeo e a memória, mostra o que vai baixar e as licenças, e só
+continua depois da sua confirmação. Antes dele: Git, Python 3.10 a 3.12, Node e FFmpeg (ele
+diz o comando do que faltar). Download interrompido continua de onde parou.
+
+| Perfil | Máquina | O que entrega | Modelos |
+| --- | --- | --- | --- |
+| completo | placa de 16 GB e 32 GB de RAM | vídeo animado, boca acompanhando a fala, som do lugar | cerca de 63 GB |
+| leve | placa de 8 a 12 GB | vídeo animado sem sincronia labial, som do lugar | cerca de 33 GB |
+| parado | placa de 6 GB | quadros parados com movimento de câmera | cerca de 9 GB |
+| editor | sem placa compatível | editor, cortes, legendas e vozes | cerca de 0,3 GB |
+
+`python -m engine.instalar --diagnostico` confere o que falta. Só o perfil completo foi
+testado, em Windows 11 com AMD Radeon RX 9060 XT 16 GB; NVIDIA, Linux e os perfis menores
+não foram testados. Escrever roteiros por IA precisa do LM Studio ou do Ollama.
+
+Abra `http://127.0.0.1:8765`. O servidor é de uso local e não tem autenticação: não o
+exponha na rede.
 
 ## Linha de comando
 
@@ -107,7 +110,8 @@ exponha na rede. Para o vídeo por IA, siga [docs/VIDEO_IA.md](docs/VIDEO_IA.md)
 python -m engine.serie criar "Minha Série" --premissa "..." --formato vertical
 python -m engine.serie personagem minha-serie "Nome" --descricao "appearance in English"
 python -m engine.serie roteiro minha-serie "a ideia de hoje" --segundos 45
-python -m engine.serie produzir minha-serie ep001 --duracao 2:00
+python -m engine.serie alongar minha-serie ep001 --duracao 1:00   # mais falas
+python -m engine.serie produzir minha-serie ep001
 
 # vídeo avulso
 python -m engine.pipeline "3 truques de foco" --segundos 40
@@ -125,16 +129,17 @@ RX 9060 XT 16 GB. A geração é lenta e roda melhor com a placa livre.
 | Etapa | Tempo |
 | --- | --- |
 | Um quadro (FLUX.2 klein) | 20 a 45 s |
-| Plano com sincronia labial (Wan 2.2 S2V) | cerca de 2 min 20 s |
+| Um som (Stable Audio 3, até 60 s) | 2 a 10 s |
+| Fala de 3 s com a boca (InfiniteTalk) | 5 a 8 min |
+| Plano sem fala (Wan 2.2 S2V) | cerca de 2 min 20 s |
 | Episódio de 27 s, do zero | cerca de 1 h 30 min |
-| Episódio de 2 min (34 planos), com os quadros já desenhados | cerca de 1 h 35 min |
+| Animação e montagem de um episódio de 67 s, com os quadros prontos | 74 min |
 
 ## Limitações
 
 - Roupas, objetos e mãos podem variar ou deformar entre planos; assista antes de publicar.
-- A sincronia labial vale só nos planos em que quem fala aparece grande.
-- Não há música nem som ambiente gerados: num vídeo alongado, o que não é fala fica
-  em silêncio.
+- A boca acompanha a fala quando há um rosto à vista; com dois de frente, não.
+- O som do lugar é gerado sem conferência: ouça antes de publicar.
 - O sotaque de uma voz criada por descrição não é garantido.
 
 ## Documentação

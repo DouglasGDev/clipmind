@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import threading
@@ -45,6 +46,8 @@ _EPISODIO = re.compile(r"ep\d{3,}")
 # ------------------------------------------------------------------- a fila
 
 _FILA = ThreadPoolExecutor(max_workers=1, thread_name_prefix="serie")
+# roteiro escrito na nuvem não usa a placa: não precisa esperar horas de vídeo
+_FILA_TEXTO = ThreadPoolExecutor(max_workers=1, thread_name_prefix="texto")
 _TRABALHOS: dict[str, dict] = {}
 _TRAVA = threading.Lock()
 _TRAVA_VOZ = threading.Lock()
@@ -70,8 +73,37 @@ def _enfileirar(tipo: str, serie: str, alvo: str, fazer: Callable[[Callable], An
             if len(_TRABALHOS) <= _GUARDADOS:
                 break
             _TRABALHOS.pop(antigo)
-    _FILA.submit(_executar, trabalho, fazer)
+    if tipo == "roteiro" and not llm.na_maquina():
+        trabalho["na_nuvem"] = True
+        _FILA_TEXTO.submit(_executar_na_nuvem, trabalho, fazer)
+    else:
+        _FILA.submit(_executar, trabalho, fazer)
     return trabalho
+
+
+def _executar_na_nuvem(trabalho: dict, fazer: Callable[[Callable], Any]) -> None:
+    """Sem os controles da placa: eles são globais e mexeriam no vídeo que está animando."""
+    if trabalho["status"] == "cancelado":
+        return
+    trabalho.update(status="rodando", iniciado_em=time.time())
+    try:
+        resultado = fazer(trabalho["progresso"].append)
+    except Exception as e:  # a fila não pode morrer
+        trabalho.update(status="erro", erro=str(e) if isinstance(e, _ERROS) else f"{type(e).__name__}: {e}")
+    else:
+        if trabalho["status"] != "cancelado":
+            trabalho.update(status="pronto", resultado=resultado)
+    finally:
+        trabalho["terminado_em"] = time.time()
+
+
+def _manter_acordado(sim: bool) -> None:
+    """No Windows, segura a suspensão enquanto este trabalho roda."""
+    if os.name == "nt":
+        import ctypes
+
+        continuo, sistema = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(continuo | (sistema if sim else 0))
 
 
 def _executar(trabalho: dict, fazer: Callable[[Callable], Any]) -> None:
@@ -84,6 +116,7 @@ def _executar(trabalho: dict, fazer: Callable[[Callable], Any]) -> None:
     comfy.rearmar()
     trabalho.update(status="rodando", iniciado_em=time.time())
     pl.definir_ouvinte(avisar)  # as linhas do render entram no mesmo andamento
+    _manter_acordado(True)  # um episódio leva horas: o computador não pode dormir no meio
     try:
         resultado = fazer(avisar)
     except comfy.Cancelado:
@@ -95,6 +128,7 @@ def _executar(trabalho: dict, fazer: Callable[[Callable], Any]) -> None:
     else:
         trabalho.update(status="pronto", resultado=resultado)
     finally:
+        _manter_acordado(False)
         pl.definir_ouvinte(None)
         trabalho["terminado_em"] = time.time()
         if not _pendentes() and comfy.no_ar():
@@ -148,7 +182,7 @@ def _ident(valor: str) -> str:
 
 
 def _tipo(colecao: str) -> str:
-    return {"personagens": "personagem", "cenarios": "cenario"}[colecao]
+    return {"personagens": "personagem", "cenarios": "cenario", "objetos": "objeto"}[colecao]
 
 
 def _url(serie: sr.Serie, arquivo: Path) -> str | None:
@@ -160,7 +194,7 @@ def _url(serie: sr.Serie, arquivo: Path) -> str | None:
 
 
 def _itens(serie: sr.Serie, tipo: str) -> list[dict]:
-    colecao = serie.dados["personagens" if tipo == "personagem" else "cenarios"]
+    colecao = serie.dados[sr.PASTAS[tipo]]
     saida = []
     for ident, dados in colecao.items():
         item = {
@@ -204,9 +238,9 @@ def _planos(serie: sr.Serie, ep_id: str) -> list[dict]:
 
 
 def _capa(serie: sr.Serie, ep_id: str) -> str | None:
-    """O pôster do vídeo; antes dele, o primeiro quadro desenhado."""
+    """A capa para postar; sem ela, o pôster do vídeo ou o primeiro quadro desenhado."""
     pasta = serie.pasta / "episodios" / ep_id
-    capa = _url(serie, pasta / "capa.jpg")
+    capa = _url(serie, pasta / "capa_social.jpg") or _url(serie, pasta / "capa.jpg")
     for plano in _planos(serie, ep_id):
         if capa:
             break
@@ -219,7 +253,8 @@ def _resumo_do_episodio(serie: sr.Serie, ep_id: str) -> dict:
     topo = sr.ler_cabecalho(texto, serie)
     try:
         lido = sr.ler_episodio(texto, serie)
-        validacao = {"ok": True, "cenas": len(lido["cenas"]), "segundos": lido["estimado"]}
+        validacao = {"ok": True, "cenas": len(lido["cenas"]), "segundos": lido["estimado"],
+                     "video": lido["estimado_video"]}
     except sr.SerieError as e:
         lido, validacao = None, {"ok": False, "erro": str(e)}
     elenco = []
@@ -230,6 +265,7 @@ def _resumo_do_episodio(serie: sr.Serie, ep_id: str) -> dict:
         "resumo": topo["resumo"], "gancho": " ".join(topo["ganchos"]), "ideias": topo["ideias"],
         "evolucao": topo["evolucao"], "elenco": list(dict.fromkeys(elenco)),
         "validacao": validacao, "capa": _capa(serie, ep_id), "resultado": _resultado(serie, ep_id),
+        "capa_social": _url(serie, serie.pasta / "episodios" / ep_id / "capa_social.jpg"),
         "duracao": topo["duracao"],
     }
 
@@ -257,7 +293,7 @@ def _storyboard(serie: sr.Serie, ep_id: str, texto: str) -> list[dict]:
         quadros = [url for url, _plano in prontos if url]
         cenas.append({
             "numero": numero, "cenario": cena["cenario"], "visual": cena["visual"],
-            "acao": cena.get("acao") or "",
+            "acao": cena.get("acao") or "", "som": cena.get("som") or "",
             "fundo": _url(serie, serie.imagem_cenario(cena["cenario"])) if cena["cenario"] else None,
             "quadros": quadros,
             "planos": [plano for url, plano in prontos if url],  # na ordem dos quadros
@@ -293,6 +329,7 @@ def _serie_completa(serie: sr.Serie) -> dict:
                 for p in _itens(serie, "personagem")
             ],
             "cenarios": _itens(serie, "cenario"),
+            "objetos": _itens(serie, "objeto"),
             "pasta": str(serie.pasta),
         },
         "episodios": _episodios(serie),
@@ -373,7 +410,8 @@ async def listar():
     gerador = {"instalado": (comfy.pasta() / "main.py").is_file(), "pasta": str(comfy.pasta())}
     return {
         "series": [_cartao_de_serie(s) for s in _todas()], "gerador": gerador,
-        "criar_voz": vozes.qwen_instalado(), **_catalogo(),
+        "criar_voz": vozes.qwen_instalado(),
+        "copiar_voz": vozes.qwen_instalado() or vozes.chatterbox_instalado(), **_catalogo(),
     }
 
 
@@ -400,6 +438,8 @@ async def cancelar(ident: str):
     if trabalho is None:
         raise HTTPException(status_code=404, detail="Trabalho não encontrado")
     if trabalho["status"] == "na fila":
+        trabalho.update(status="cancelado", terminado_em=time.time())
+    elif trabalho["status"] == "rodando" and trabalho.get("na_nuvem"):
         trabalho.update(status="cancelado", terminado_em=time.time())
     elif trabalho["status"] == "rodando":
         trabalho["progresso"].append("cancelando…")
@@ -476,8 +516,14 @@ async def apagar_ideia(sid: str, ident: str):
 # ------------------------------------------------- personagens e cenários
 
 def _salvar_item(serie: sr.Serie, tipo: str, ident: str, corpo: dict) -> None:
+    if tipo == "objeto":
+        serie.adicionar_objeto(ident, _texto(corpo, "descricao"), nome=_texto(corpo, "nome"))
+        return
     if tipo == "cenario":
-        serie.adicionar_cenario(ident, _texto(corpo, "descricao"))
+        serie.adicionar_cenario(
+            ident, _texto(corpo, "descricao"),
+            **{c: _texto(corpo, c) for c in ("ambiente", "radio") if c in corpo},
+        )
         return
     serie.adicionar_personagem(
         ident, _texto(corpo, "descricao"), nome=_texto(corpo, "nome"),
@@ -489,9 +535,21 @@ def _salvar_item(serie: sr.Serie, tipo: str, ident: str, corpo: dict) -> None:
 
 
 def _colecao(serie: sr.Serie, colecao: str) -> str:
-    if colecao not in ("personagens", "cenarios"):
+    if colecao not in ("personagens", "cenarios", "objetos"):
         raise HTTPException(status_code=404, detail="Coleção não encontrada")
     return _tipo(colecao)
+
+
+@router.post("/api/series/{sid}/episodios/{ep_id}/capa")
+async def montar_capa(sid: str, ep_id: str, request: Request):
+    serie = _abrir(sid)
+    _arquivo_do_episodio(serie, ep_id)
+    proxima = bool((await _corpo(request)).get("proxima"))
+    try:
+        caminho = await asyncio.to_thread(sr.capa_do_episodio, serie, ep_id, proxima)
+    except (sr.capa.CapaError, sr.SerieError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
+    return {"capa_social": _url(serie, caminho)}
 
 
 @router.post("/api/series/{sid}/{colecao}")
@@ -672,6 +730,24 @@ async def duracao(sid: str, ep_id: str, corpo: dict):
     return _episodio(serie, ep_id)
 
 
+@router.post("/api/series/{sid}/episodios/{ep_id}/alongar")
+async def alongar(sid: str, ep_id: str):
+    """O LLM local escreve mais falas até o tempo escolhido; o que se vê não muda."""
+    serie = _abrir(sid)
+    episodio = _episodio(serie, ep_id)
+    if not episodio["validacao"]["ok"]:
+        raise HTTPException(status_code=400, detail=episodio["validacao"]["erro"])
+    if not episodio["duracao"]:
+        raise HTTPException(status_code=400, detail="Escolha o tempo do vídeo primeiro")
+
+    def fazer(avisar: Callable) -> dict:
+        avisar("o LLM local está escrevendo mais falas")
+        sr.alongar_com_llm(sr.Serie.abrir(sid), ep_id)
+        return {"episodio": ep_id}
+
+    return {"trabalho": _enfileirar("roteiro", sid, ep_id, fazer)}
+
+
 @router.post("/api/series/{sid}/episodios/{ep_id}/produzir")
 async def produzir(sid: str, ep_id: str):
     serie = _abrir(sid)
@@ -679,10 +755,26 @@ async def produzir(sid: str, ep_id: str):
     if not episodio["validacao"]["ok"]:
         raise HTTPException(status_code=400, detail=episodio["validacao"]["erro"])
 
+    return {"trabalho": _enfileirar("video", sid, ep_id, _producao(sid, ep_id))}
+
+
+def _producao(sid: str, ep_id: str) -> Callable:
     def fazer(avisar: Callable) -> dict:
         return sr.produzir(sr.Serie.abrir(sid), ep_id, store=STORE, avisar=avisar)
 
-    return {"trabalho": _enfileirar("video", sid, ep_id, fazer)}
+    return fazer
+
+
+@router.post("/api/series/{sid}/produzir-todos")
+async def produzir_todos(sid: str):
+    """Põe na fila, em ordem, cada episódio válido que ainda não tem vídeo."""
+    faltam = sorted(
+        e["id"] for e in _episodios(_abrir(sid))
+        if e["validacao"]["ok"] and not (e["resultado"] or {}).get("video")
+    )
+    if not faltam:
+        raise HTTPException(status_code=400, detail="Todos os episódios prontos já têm vídeo")
+    return {"trabalhos": [_enfileirar("video", sid, ep, _producao(sid, ep)) for ep in faltam]}
 
 
 @router.get("/api/series/{sid}/episodios/{ep_id}/video")

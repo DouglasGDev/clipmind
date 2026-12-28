@@ -131,6 +131,8 @@ PRESETS: tuple[Provedor, ...] = (
         tipo="cli",
         comando=("opencode", "run"),
         modelos_cmd=("opencode", "models"),
+        # sem modelo o OpenCode usa o padrão da conta, que pode cobrar
+        modelo="opencode/deepseek-v4.1-flash-free",
     ),
 )
 

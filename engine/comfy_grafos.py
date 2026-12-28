@@ -1,6 +1,7 @@
 """
 Os grafos do gerador, no formato de API, transcritos dos fluxos oficiais do ComfyUI
-(`video_wan2_2_5B_ti2v`, `video_wan2_2_14B_s2v` e `image_flux2_klein_image_edit_4b_distilled`).
+(`video_wan2_2_5B_ti2v`, `video_wan2_2_14B_s2v`, `image_flux2_klein_image_edit_4b_distilled` e
+`audio_stable_audio_3_medium`, aqui com os modelos pequenos).
 """
 from __future__ import annotations
 
@@ -22,6 +23,17 @@ FALA_LORA = "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors"
 FALA_OUVIDO = "wav2vec2_large_english_fp16.safetensors"
 FALA_VAE = "wan_2.1_vae.safetensors"
 FALA_FPS = 16
+# InfiniteTalk: a fala desenhada pelo modelo, sobre o Wan 2.1 I2V
+CONVERSA_MODELO = "Wan2_1-I2V-14B-480p_fp8_e4m3fn_scaled_KJ.safetensors"
+CONVERSA_PATCH = "wan2.1_infiniteTalk_single_fp16.safetensors"
+CONVERSA_LORA = "lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors"
+CONVERSA_OUVIDO = "wav2vec2-chinese-base_fp16.safetensors"
+CONVERSA_VISAO = "clip_vision_h.safetensors"
+CONVERSA_FPS = 25
+# Som do lugar: Stable Audio 3 pequeno, um para efeitos e ambiente e outro para música
+SOM_EFEITOS = "stable_audio_3_small_sfx.safetensors"
+SOM_MUSICA = "stable_audio_3_small_music.safetensors"
+SOM_TEXTO = "t5gemma_b_b_ul2.safetensors"
 
 
 def grafo_imagem(
@@ -154,6 +166,7 @@ def grafo_fala(
     negativo: str,
     passos: int = 4,
     cfg: float = 1.0,
+    descarte: int = 0,
     prefixo: str = "clipmind/fala",
 ) -> dict:
     """
@@ -161,6 +174,7 @@ def grafo_fala(
 
     O VAE queima o primeiro quadro; como no fluxo oficial, o primeiro latente é repetido antes
     de decodificar e os quadros a mais (4) saem, sem deslocar a imagem em relação ao áudio.
+    `descarte` tira mais quadros do começo: quem chama começa o áudio mais cedo na mesma medida.
     """
     return {
         "modelo": {"class_type": "UNETLoader",
@@ -201,9 +215,80 @@ def grafo_fala(
                                   "tile_size": 256, "overlap": 32,
                                   "temporal_size": 4096, "temporal_overlap": 8}},
         "apara": {"class_type": "ImageFromBatch",
-                  "inputs": {"image": ["decodifica", 0], "batch_index": 4, "length": 4096}},
+                  "inputs": {"image": ["decodifica", 0], "batch_index": 4 + descarte,
+                             "length": 4096}},
         "monta": {"class_type": "CreateVideo",
                   "inputs": {"images": ["apara", 0], "fps": FALA_FPS}},
+        "salva": {"class_type": "SaveVideo",
+                  "inputs": {"video": ["monta", 0], "filename_prefix": prefixo,
+                             "format": "auto", "codec": "auto"}},
+    }
+
+
+def grafo_conversa(
+    imagem: str,
+    audio: str,
+    pedido: str,
+    *,
+    largura: int,
+    altura: int,
+    quadros: int,
+    semente: int,
+    passos: int = 6,
+    prefixo: str = "clipmind/conversa",
+) -> dict:
+    """
+    InfiniteTalk (Wan 2.1 I2V 14B): quadro inicial + áudio da fala → MP4 a 25 fps.
+
+    A boca sai do próprio modelo, junto com o corpo, e o áudio começa no primeiro quadro.
+    """
+    return {
+        "modelo": {"class_type": "UNETLoader",
+                   "inputs": {"unet_name": CONVERSA_MODELO, "weight_dtype": "default"}},
+        "turbo": {"class_type": "LoraLoaderModelOnly",
+                  "inputs": {"model": ["modelo", 0], "lora_name": CONVERSA_LORA,
+                             "strength_model": 1.0}},
+        "remendo": {"class_type": "ModelPatchLoader", "inputs": {"name": CONVERSA_PATCH}},
+        "clip": {"class_type": "CLIPLoader",
+                 "inputs": {"clip_name": WAN_TEXTO, "type": "wan", "device": "default"}},
+        "vae": {"class_type": "VAELoader", "inputs": {"vae_name": FALA_VAE}},
+        "positivo": {"class_type": "CLIPTextEncode", "inputs": {"text": pedido, "clip": ["clip", 0]}},
+        "negativo": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["positivo", 0]}},
+        "visao": {"class_type": "CLIPVisionLoader", "inputs": {"clip_name": CONVERSA_VISAO}},
+        "inicio": {"class_type": "LoadImage", "inputs": {"image": imagem}},
+        "olhar": {"class_type": "CLIPVisionEncode",
+                  "inputs": {"clip_vision": ["visao", 0], "image": ["inicio", 0], "crop": "none"}},
+        "ouvido": {"class_type": "AudioEncoderLoader",
+                   "inputs": {"audio_encoder_name": CONVERSA_OUVIDO}},
+        "som": {"class_type": "LoadAudio", "inputs": {"audio": audio}},
+        "escuta": {"class_type": "AudioEncoderEncode",
+                   "inputs": {"audio_encoder": ["ouvido", 0], "audio": ["som", 0]}},
+        "conversa": {"class_type": "WanInfiniteTalkToVideo",
+                     "inputs": {"mode": "single_speaker", "model": ["turbo", 0],
+                                "model_patch": ["remendo", 0], "positive": ["positivo", 0],
+                                "negative": ["negativo", 0], "vae": ["vae", 0],
+                                "width": largura, "height": altura, "length": quadros,
+                                "clip_vision_output": ["olhar", 0], "start_image": ["inicio", 0],
+                                "audio_encoder_output_1": ["escuta", 0],
+                                "motion_frame_count": 9, "audio_scale": 1.0}},
+        "ruido": {"class_type": "RandomNoise", "inputs": {"noise_seed": semente}},
+        "guia": {"class_type": "CFGGuider",
+                 "inputs": {"model": ["conversa", 0], "positive": ["conversa", 1],
+                            "negative": ["conversa", 2], "cfg": 1.0}},
+        "metodo": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "sigmas": {"class_type": "BasicScheduler",
+                   "inputs": {"model": ["conversa", 0], "scheduler": "normal", "steps": passos,
+                              "denoise": 1.0}},
+        "amostra": {"class_type": "SamplerCustomAdvanced",
+                    "inputs": {"noise": ["ruido", 0], "guider": ["guia", 0],
+                               "sampler": ["metodo", 0], "sigmas": ["sigmas", 0],
+                               "latent_image": ["conversa", 3]}},
+        "decodifica": {"class_type": "VAEDecodeTiled",
+                       "inputs": {"samples": ["amostra", 0], "vae": ["vae", 0],
+                                  "tile_size": 256, "overlap": 32,
+                                  "temporal_size": 4096, "temporal_overlap": 8}},
+        "monta": {"class_type": "CreateVideo",
+                  "inputs": {"images": ["decodifica", 0], "fps": CONVERSA_FPS}},
         "salva": {"class_type": "SaveVideo",
                   "inputs": {"video": ["monta", 0], "filename_prefix": prefixo,
                              "format": "auto", "codec": "auto"}},
@@ -228,4 +313,34 @@ def grafo_traducao(texto: str, contexto: str = "") -> dict:
                                       + (f"\n\nThe characters are:\n{contexto}" if contexto else "")
                                       + f"\n\nPortuguese: {texto}\nEnglish:"}},
         "mostra": {"class_type": "PreviewAny", "inputs": {"source": ["gera", 0]}},
+    }
+
+
+def grafo_som(
+    pedido: str,
+    *,
+    segundos: float,
+    semente: int,
+    modelo: str = SOM_EFEITOS,
+    passos: int = 8,
+    prefixo: str = "clipmind/som",
+) -> dict:
+    """Stable Audio 3: texto → FLAC estéreo com a duração pedida."""
+    return {
+        "modelo": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": modelo}},
+        "clip": {"class_type": "CLIPLoader",
+                 "inputs": {"clip_name": SOM_TEXTO, "type": "stable_audio", "device": "default"}},
+        "positivo": {"class_type": "CLIPTextEncode", "inputs": {"text": pedido, "clip": ["clip", 0]}},
+        "negativo": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["clip", 0]}},
+        "latente": {"class_type": "EmptyLatentAudio",
+                    "inputs": {"seconds": segundos, "batch_size": 1}},
+        "amostra": {"class_type": "KSampler",
+                    "inputs": {"model": ["modelo", 0], "positive": ["positivo", 0],
+                               "negative": ["negativo", 0], "latent_image": ["latente", 0],
+                               "seed": semente, "steps": passos, "cfg": 1.0,
+                               "sampler_name": "lcm", "scheduler": "simple", "denoise": 1.0}},
+        "decodifica": {"class_type": "VAEDecodeAudio",
+                       "inputs": {"samples": ["amostra", 0], "vae": ["modelo", 2]}},
+        "salva": {"class_type": "SaveAudio",
+                  "inputs": {"audio": ["decodifica", 0], "filename_prefix": prefixo}},
     }

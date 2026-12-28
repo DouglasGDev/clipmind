@@ -24,6 +24,9 @@ from typing import Callable, Optional
 RAIZ = Path(__file__).resolve().parents[1]
 ENDERECO_PADRAO = "http://127.0.0.1:8188"
 ESPERA_SUBIDA = 240.0
+# Teto de uma geração. Com a placa dividida com outro programa, um plano de vídeo já passou de
+# 1 h (2026-12-27); desistir aí joga fora o trabalho feito e derruba o episódio inteiro.
+PRAZO_GERACAO = 4 * 3600.0
 # Flags para Radeon no Windows: a memória pinada derruba a troca de modelos grandes
 # com `HostBuffer.read_file_slice failed` (ComfyUI issue 14250).
 FLAGS_PADRAO = ("--disable-auto-launch", "--disable-pinned-memory")
@@ -134,6 +137,31 @@ def reserva_de_vram(extras: list[str]) -> list[str]:
     return ["--reserve-vram", f"{min(ocupada + 0.5, 8.0):.1f}"]
 
 
+# o servidor que este processo subiu: só ele pode ser derrubado e reaberto
+_SERVIDOR: Optional[subprocess.Popen] = None
+
+
+def reiniciar(avisar: Callable[[str], None] = lambda _t: None) -> bool:
+    """Fecha e reabre o gerador que o app subiu. False se o que está no ar não é dele."""
+    global _SERVIDOR
+    if _SERVIDOR is None:
+        return False
+    _SERVIDOR.terminate()
+    try:
+        _SERVIDOR.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        _SERVIDOR.kill()
+        _SERVIDOR.wait(timeout=30)
+    _SERVIDOR = None
+    subir(avisar)
+    return True
+
+
+def _placa_travou(mensagem: str) -> bool:
+    """Erro de que o servidor não se recupera sozinho: o driver caiu ou o processo morreu."""
+    return any(t in mensagem for t in ("CUDA error", "hipError", "caiu no meio"))
+
+
 def subir(avisar: Callable[[str], None] = lambda _t: None) -> None:
     """Deixa o servidor respondendo; se já houver um no endereço, usa o que está lá."""
     if no_ar():
@@ -171,6 +199,8 @@ def subir(avisar: Callable[[str], None] = lambda _t: None) -> None:
                 f"O ComfyUI saiu ao subir (código {processo.returncode}). Veja {registro}."
             )
         if no_ar():
+            global _SERVIDOR
+            _SERVIDOR = processo
             return
         time.sleep(2.0)
     processo.terminate()
@@ -209,7 +239,7 @@ def _erro_do_historico(estado: dict) -> str:
     return "erro sem detalhe no histórico"
 
 
-def executar(grafo: dict, timeout: float = 3600.0) -> dict:
+def executar(grafo: dict, timeout: float = PRAZO_GERACAO) -> dict:
     """Roda um grafo no formato de API e devolve as saídas de cada nó, sem baixar nada."""
     conferir_cancelamento()
     try:
@@ -241,13 +271,20 @@ def executar(grafo: dict, timeout: float = 3600.0) -> dict:
         if estado.get("status_str") == "error":
             raise ComfyError(f"A geração falhou — {_erro_do_historico(estado)}")
         return item.get("outputs", {})
-    raise ComfyError(f"A geração passou de {timeout:.0f}s e foi abandonada.")
+    try:
+        _pedir("/interrupt", {}, timeout=10.0)  # sem isto o servidor segue ocupando a placa
+    except (urllib.error.URLError, OSError):
+        pass
+    raise ComfyError(
+        f"A geração passou de {timeout / 60:.0f} min e foi abandonada. Veja se outro programa "
+        "está usando a placa de vídeo e produza de novo: o que já ficou pronto é aproveitado."
+    )
 
 
 def rodar(
     grafo: dict,
     destino: Path | str,
-    timeout: float = 3600.0,
+    timeout: float = PRAZO_GERACAO,
     cache: Optional[Path] = None,
 ) -> Path:
     """
@@ -265,8 +302,17 @@ def rodar(
             alvo.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(guardado, alvo)
             return alvo
-    for saida in executar(grafo, timeout).values():
-        for chave in ("videos", "images", "gifs"):
+    try:
+        saidas = executar(grafo, timeout)
+    except Cancelado:
+        raise
+    except ComfyError as e:
+        # a placa trava de vez em quando no meio de um vídeo longo: reabre e tenta uma vez
+        if not _placa_travou(str(e)) or not reiniciar():
+            raise
+        saidas = executar(grafo, timeout)
+    for saida in saidas.values():
+        for chave in ("videos", "images", "gifs", "audio"):
             for arquivo in saida.get(chave, []):
                 consulta = urllib.parse.urlencode(
                     {k: arquivo.get(k, "") for k in ("filename", "subfolder", "type")}

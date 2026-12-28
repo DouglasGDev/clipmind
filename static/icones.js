@@ -16,6 +16,8 @@ const TRACOS = {
         <path class="a-folha" d="M12 6.500c1.8-1.4 4.2-1.900 6.500-1.800v11.800c-2.3-.1-4.7.4-6.500 1.800Z"/>`,
     cenario: `<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m3 17 5-5 4.5 4.5 3-3L21 19"/>
         <circle class="a-pulsa cheio" cx="16" cy="9" r="1.9"/>`,
+    objeto: `<path d="M4 11h16v9H4ZM3 8h18v3H3ZM12 8v12"/>
+        <path class="a-balanca" d="M12 8C10.5 3.8 6 3.6 6.8 6.2 7.3 8 12 8 12 8s4.7 0 5.2-1.8C18 3.6 13.500 3.8 12 8Z"/>`,
     ajustes: `<path d="M4 7h16M4 12h16M4 17h16"/><circle class="a-desliza no" cx="9" cy="7" r="2.3"/>
         <circle class="a-desliza t2 no" cx="15" cy="12" r="2.3"/><circle class="a-desliza t3 no" cx="8" cy="17" r="2.3"/>`,
     play: `<path class="cheio" d="M8 5.5v13l11-6.5z"/>`,

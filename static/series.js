@@ -2,7 +2,7 @@
 "use strict";
 
 const estado = {
-    lista: [], vozes: [], estilos: [], formatos: [], sotaques: [], gerador: null, criarVoz: false,
+    lista: [], vozes: [], estilos: [], formatos: [], sotaques: [], gerador: null, criarVoz: false, copiarVoz: false,
     sid: "", serie: null, episodios: [], ganchos: [],
     aba: "episodios", episodio: null, rascunho: null,
     ideia: "", trabalhos: [], vistos: new Set(), voltas: 0,
@@ -10,7 +10,8 @@ const estado = {
 
 const ABAS = [
     ["episodios", "Episódios", "claquete"], ["historia", "História", "historia"],
-    ["personagens", "Elenco", "elenco"], ["cenarios", "Cenários", "cenario"], ["ajustes", "Ajustes", "ajustes"],
+    ["personagens", "Elenco", "elenco"], ["cenarios", "Cenários", "cenario"], ["objetos", "Objetos", "objeto"],
+    ["ajustes", "Ajustes", "ajustes"],
 ];
 const base = () => `/api/series/${estado.sid}`;
 const deitada = () => estado.serie?.formato === "horizontal";
@@ -23,7 +24,7 @@ async function carregarLista() {
     const dados = await api("/api/series");
     Object.assign(estado, {
         lista: dados.series, vozes: dados.vozes, estilos: dados.estilos,
-        formatos: dados.formatos, sotaques: dados.sotaques || [], gerador: dados.gerador, criarVoz: dados.criar_voz,
+        formatos: dados.formatos, sotaques: dados.sotaques || [], gerador: dados.gerador, criarVoz: dados.criar_voz, copiarVoz: dados.copiar_voz,
     });
     pintarLista();
     pintarStatus();
@@ -122,20 +123,24 @@ function pintar() {
                 </div>
             </div>
         </header>
-        <div class="abas" role="tablist">${ABAS.map(([id, nome, ic]) =>
+        <div class="abas" role="tablist">${ABAS.filter(([id]) => id !== "objetos" || s.objetos).map(([id, nome, ic]) =>
             `<button type="button" role="tab" class="aba ${estado.aba === id ? "ativa" : ""}" data-aba="${id}">${icone(ic)}${nome}</button>`).join("")}</div>
         <section id="aba"></section>`;
     ({
         episodios: estado.episodio ? pintarEpisodio : pintarGaleria,
         historia: pintarHistoria, personagens: pintarElenco,
-        cenarios: pintarCenarios, ajustes: pintarAjustes,
+        cenarios: pintarCenarios, objetos: pintarObjetos, ajustes: pintarAjustes,
     })[estado.aba]();
 }
 
 /* ------------------------------------------------------ galeria e ideias */
 
-const trabalhoDe = (tipo, alvo) => [...estado.trabalhos].reverse().find(
-    (t) => t.serie === estado.sid && t.tipo === tipo && (alvo === undefined || t.alvo === alvo));
+// a API manda do mais novo ao mais antigo: vale o que está na fila ou, sem ele, o último
+const trabalhoDe = (tipo, alvo) => {
+    const meus = estado.trabalhos.filter(
+        (t) => t.serie === estado.sid && t.tipo === tipo && (alvo === undefined || t.alvo === alvo));
+    return meus.find(ativo) || meus[0];
+};
 
 function seloDoEpisodio(ep) {
     const trabalho = trabalhoDe("video", ep.id);
@@ -171,7 +176,7 @@ function caixaDoProximo() {
             <button type="button" class="botao principal" data-novo="ia" ${semElenco || escrevendo ? "disabled" : ""}>${icone("centelha")}Escrever o episódio</button>
             <button type="button" class="botao fantasma" data-guardar-ideia>${icone("ideia")}Guardar a ideia</button>
             <button type="button" class="botao fantasma" data-novo="branco">${icone("lapis")}Escrever eu mesmo</button>
-            <label class="suave">Segundos de fala <input id="segundos" type="number" min="5" max="600" value="45"></label>
+            <label class="suave">Segundos de vídeo <input id="segundos" type="number" min="5" max="600" value="65"></label>
         </div>
         ${semElenco ? '<p class="suave">Cadastre ao menos um personagem na aba Elenco.</p>' : ""}
         ${escrevendo ? `<p class="gancho">${icone("lapis")}Escrevendo o roteiro na sua máquina… ${esc(roteiro.progresso.at(-1) || "")}
@@ -179,9 +184,23 @@ function caixaDoProximo() {
     </div>`;
 }
 
+function caixaDaFila() {
+    const faltam = estado.episodios.filter((e) => e.validacao.ok && !e.resultado?.video);
+    if (!faltam.length) return "";
+    const naFila = estado.trabalhos.filter((t) => t.tipo === "video" && t.serie === estado.sid && ativo(t));
+    return `<div class="cartao fila-producao">
+        <div><h3>${faltam.length} episódio(s) escrito(s) esperando vídeo</h3>
+            <p class="suave">${naFila.length
+                ? `${naFila.length} na fila, um de cada vez. Deixe o computador ligado e este programa aberto.`
+                : "Cada um leva de 2 a 3 horas na placa. Dá para pôr todos na fila e deixar fazendo de noite."}</p></div>
+        <button type="button" class="botao principal" data-produzir-todos ${naFila.length >= faltam.length ? "disabled" : ""}>
+            ${icone("claquete")}Produzir todos</button>
+    </div>`;
+}
+
 function pintarGaleria() {
     const episodios = [...estado.episodios].reverse();
-    $("#aba").innerHTML = `${caixaDoProximo()}
+    $("#aba").innerHTML = `${caixaDoProximo()}${caixaDaFila()}
         ${episodios.length
             ? `<div class="galeria ${deitada() ? "largo" : ""}">${episodios.map(cartaoDoEpisodio).join("")}</div>`
             : '<div class="vazio"><h3>Nenhum episódio ainda</h3><p>Escreva a primeira ideia acima e a história começa.</p></div>'}`;
@@ -195,7 +214,7 @@ function andamentoDe(trabalho) {
     let fase = 0, fracao = 0.02;
     for (const linha of trabalho.progresso) {
         const quadro = linha.match(/^quadro (\d+)\/(\d+)/);
-        const movimento = linha.match(/^movimento (\d+)\/(\d+)/);
+        const movimento = linha.match(/^(?:movimento|fala) (\d+)\/(\d+)/);
         if (linha.startsWith("vozes")) [fase, fracao] = [0, 0.04];
         else if (/^(desenhando|redesenhando|ficha|cenário)/.test(linha)) [fase, fracao] = [1, Math.max(fracao, 0.06)];
         else if (quadro) [fase, fracao] = [1, 0.08 + 0.17 * (quadro[1] / quadro[2])];
@@ -245,6 +264,7 @@ function cenaHtml(cena) {
                 <div class="fala">${avatarHtml(f.avatar, f.nome, f.cor)}
                     <div><b style="color:${esc(f.cor)}">${esc(f.nome)}</b>${esc(f.texto)}</div></div>`).join("")}</div>
             ${cena.acao || cena.visual ? `<p class="visual">${esc(cena.acao || cena.visual)}</p>` : ""}
+            ${cena.som ? `<p class="visual"><b>Som:</b> ${esc(cena.som)}</p>` : ""}
         </div>
     </article>`;
 }
@@ -257,29 +277,32 @@ function videoDoEpisodio(ep) {
     return `<span class="vazio-video">${icone("claquete", "54px")}O vídeo aparece aqui<br>depois de produzido.</span>`;
 }
 
-/* O tempo que o vídeo deve ter: o que passar das falas vira planos sem fala. */
+/* O tempo que o vídeo deve ter: vem das falas, então um tempo maior pede mais roteiro. */
 const TEMPOS = [30, 45, 60, 90, 120, 180, 300];
 const LIMITE_VERTICAL = 180; // Shorts
 const emMinutos = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 
 function campoDeTempo(ep, ocupado) {
-    const falas = ep.validacao.ok ? Math.round(ep.validacao.segundos) : 0;
+    const atual = ep.validacao.ok ? Math.round(ep.validacao.video) : 0;
     const opcoes = [...new Set([...TEMPOS, ep.duracao].filter(Boolean))]
         .filter((s) => deitada() || s <= LIMITE_VERTICAL)
         .sort((a, b) => a - b);
-    const extra = ep.duracao ? ep.duracao - falas : 0;
-    const planos = Math.round(extra / 4);
-    // medido nesta placa: ~6 min por plano animado de 3 s; um terço dos planos é parado
-    const horas = Math.max(0.5, Math.round((planos * 5) / 30) / 2);
+    const escrita = trabalhoDe("roteiro", ep.id);
+    const escrevendo = escrita && ativo(escrita);
+    const falta = ep.validacao.ok && ep.duracao && atual < ep.duracao * 0.9;
+    const aviso = escrevendo
+        ? `${icone("lapis")}Escrevendo mais falas na sua máquina…`
+        : falta
+            ? `O roteiro tem fala para uns ${atual}s. Peça mais falas para chegar a ${emMinutos(ep.duracao)}: o que se vê em cada cena continua igual.`
+            : "O vídeo dura o que as falas durarem. Para um vídeo maior, escolha o tempo e peça mais falas.";
     return `<div class="tempo">
         <label>${icone("espera")}Tempo do vídeo
-            <select id="duracao" ${ocupado ? "disabled" : ""}>
-                <option value="">Só as falas</option>
+            <select id="duracao" ${ocupado || escrevendo ? "disabled" : ""}>
+                <option value="">Como está</option>
                 ${opcoes.map((s) => `<option value="${s}" ${s === ep.duracao ? "selected" : ""}>${emMinutos(s)} min</option>`).join("")}
             </select></label>
-        <p class="suave">${extra >= 2
-            ? `Cerca de ${planos} planos a mais, sem fala, com detalhes e reações antes de cada fala. Some perto de ${String(horas).replace(".", ",")} h de placa.`
-            : "O vídeo dura o que as falas durarem. Escolha um tempo maior para a cena se alongar entre elas."}</p>
+        <p class="suave">${aviso}</p>
+        ${falta && !escrevendo ? `<button type="button" class="botao pequeno principal" data-alongar ${ocupado ? "disabled" : ""}>${icone("centelha")}Escrever mais falas</button>` : ""}
     </div>`;
 }
 
@@ -322,6 +345,10 @@ function pintarEpisodio() {
                     <button type="button" class="botao grande fantasma" data-editar-roteiro>${icone("lapis")}Editar roteiro</button>
                     <button type="button" class="botao pequeno perigo" data-remover-ep>Remover</button>
                 </div>
+                ${ep.capa_social !== undefined ? `<div class="acoes capa-do-post">
+                    ${ep.capa_social ? `<a class="botao pequeno" href="${esc(ep.capa_social)}" download="${esc(estado.sid)}-${esc(ep.id)}-capa.jpg">${icone("baixar")}Baixar capa</a>` : ""}
+                    <button type="button" class="botao pequeno fantasma" data-capa="${ep.capa_social ? "proxima" : "criar"}">${icone("cenario")}${ep.capa_social ? "Trocar imagem da capa" : "Criar capa para postar"}</button>
+                </div>` : ""}
                 ${r?.video ? `<p class="suave">${Math.round(r.duracao)}s de vídeo · ${r.planos} planos · produzido em ${r.minutos_de_producao} min ·
                     <a href="/editor">abrir no editor</a></p>` : ""}
                 <div id="andamento">${cartaoDeAndamento(trabalho)}</div>
@@ -473,6 +500,19 @@ function pintarCenarios() {
     </div>`;
 }
 
+function pintarObjetos() {
+    $("#aba").innerHTML = `
+        <p class="suave">Coisas que voltam nos episódios e puxam a história. No roteiro, use a linha <code>Objetos:</code>.</p>
+        <div class="elenco">
+        ${(estado.serie.objetos || []).map((o) => `
+            <article class="cartao clicavel ator" data-editar="${esc(o.id)}">
+                ${o.imagem ? `<img src="${esc(o.imagem)}" alt="${esc(o.nome)}">` : '<div class="sem-arte">sem imagem ainda<br>clique para enviar ou gerar</div>'}
+                <div class="sobre"><h3>${esc(o.nome)}</h3><p>No roteiro: ${esc(o.id)}</p></div>
+            </article>`).join("")}
+        <button type="button" class="serie-nova ator" data-editar=""><span>${icone("mais")}Novo objeto</span></button>
+    </div>`;
+}
+
 const opcoesVoz = (atual, comAuto) =>
     (comAuto ? '<option value="">Escolher automaticamente</option>' : "") +
     estado.vozes.map((v) => `<option value="${esc(v.id)}" ${v.id === atual ? "selected" : ""}>${esc(nomeVoz(v.id))}</option>`).join("");
@@ -483,7 +523,7 @@ const opcoesSotaque = (atual, herdar) =>
 
 /* copiar a voz de uma gravação: é o jeito de ter o sotaque exato de uma pessoa */
 function blocoDeGravacao(ident) {
-    if (!estado.criarVoz) return "";
+    if (!estado.copiarVoz) return "";
     return `<details class="gravacao"><summary>${icone("voz")}Usar uma gravação (copia o jeito e o sotaque)</summary>
         <p class="suave">10 a 20 segundos de fala limpa, sem música, de alguém da região que você quer.</p>
         <input type="file" data-gravacao accept="audio/*,video/*">
@@ -517,17 +557,19 @@ async function enviarGravacao(botao) {
 
 function abrirItem(ident) {
     const personagem = estado.aba === "personagens";
-    const colecao = personagem ? estado.serie.personagens : estado.serie.cenarios;
+    const objeto = estado.aba === "objetos";
+    const colecao = estado.serie[estado.aba];
     const item = colecao.find((x) => x.id === ident) || null;
     const janela = $("#janela");
     janela.dataset.item = item ? item.id : "";
-    const titulo = item ? (item.nome || item.id) : (personagem ? "Novo personagem" : "Novo cenário");
-    const molde = personagem ? "" : (deitada() ? "cenario-h" : "cenario-v");
+    const titulo = item ? (item.nome || item.id)
+        : personagem ? "Novo personagem" : objeto ? "Novo objeto" : "Novo cenário";
+    const molde = personagem || objeto ? "" : (deitada() ? "cenario-h" : "cenario-v");
 
     const campos = personagem ? `
         <label>Nome<input name="nome" required maxlength="40" value="${esc(item?.nome)}"></label>
-        <label>Aparência (inglês rende melhor)
-            <textarea name="descricao" rows="3" required placeholder="a chubby badger barber with round glasses and a striped apron">${esc(item?.descricao)}</textarea></label>
+        <label>Aparência (pode escrever em português; diga qual é o bicho)
+            <textarea name="descricao" rows="3" required placeholder="um jabuti carteiro, com boné azul e bolsa de couro">${esc(item?.descricao)}</textarea></label>
         <label>Jeito de ser e de falar (o roteirista lê isto)
             <textarea name="papel" rows="2" placeholder="resmungão, mas de bom coração; fala frases curtas">${esc(item?.papel)}</textarea></label>
         <div class="dupla">
@@ -545,10 +587,19 @@ function abrirItem(ident) {
                 <input type="range" name="tom" min="-8" max="8" step="0.5" value="${item.tom}"></label>
             <label>Ritmo: <output>${item.ritmo}</output>
                 <input type="range" name="ritmo" min="0.7" max="1.4" step="0.05" value="${item.ritmo}"></label>
-        </div>` : ""}` : `
+        </div>` : ""}` : objeto ? `
+        <label>Nome<input name="nome" required maxlength="40" value="${esc(item?.nome)}"></label>
+        <label>Como é o objeto (pode escrever em português)
+            <textarea name="descricao" rows="4" required placeholder="uma tesoura dourada antiga, com uma fita vermelha no cabo">${esc(item?.descricao)}</textarea></label>` : `
         <label>Nome do lugar<input name="nome" required maxlength="40" value="${esc(item?.id)}" ${item ? "readonly" : ""}></label>
-        <label>Como é o lugar (inglês rende melhor)
-            <textarea name="descricao" rows="4" required placeholder="a cozy old barbershop with a red leather chair and morning light">${esc(item?.descricao)}</textarea></label>`;
+        <label>Como é o lugar (só o lugar, sem citar gente)
+            <textarea name="descricao" rows="4" required placeholder="uma barbearia antiga e aconchegante, com cadeira de couro vermelho e luz da manhã">${esc(item?.descricao)}</textarea></label>
+        <label>Som do lugar (barulho de fundo, bem leve; vazio: o app deduz do lugar)
+            <input name="ambiente" maxlength="200" value="${esc(item?.ambiente)}" placeholder="barbearia calma, rua ao longe"></label>
+        <label>Música no rádio (vazio: sem rádio em cena)
+            <input name="radio" maxlength="200" value="${esc(item?.radio)}" placeholder="bossa nova instrumental, violão suave"></label>
+        ${item && item.radio && item.imagem && !item.radio_na_arte
+            ? `<button type="button" class="botao pequeno" data-gerar="radio">${icone("centelha")}Colocar o rádio na imagem</button>` : ""}`;
 
     janela.innerHTML = `
         <h2>${esc(titulo)}</h2>
@@ -700,9 +751,15 @@ async function atualizarProducao() {
     const ep = estado.episodio;
     if (!ep || !$("#andamento")) return;
     const trabalho = trabalhoDe("video", ep.id);
-    $("#andamento").innerHTML = cartaoDeAndamento(trabalho);
-    const registro = $(".registro");
-    if (registro) registro.scrollTop = registro.scrollHeight;
+    // só redesenha quando muda: trocar o botão a cada 2 s engolia o clique em Cancelar
+    const alvo = $("#andamento");
+    const cartao = cartaoDeAndamento(trabalho);
+    if (alvo.cartao !== cartao) {
+        alvo.innerHTML = cartao;
+        alvo.cartao = cartao;
+        const registro = $(".registro");
+        if (registro) registro.scrollTop = registro.scrollHeight;
+    }
     if (trabalho?.status === "rodando" && estado.voltas % 5 === 0) {
         const novo = await api(`${base()}/episodios/${ep.id}`);
         const cenas = $("#cenas");
@@ -793,6 +850,12 @@ async function aoClicar(evento) {
         await api(`${base()}/${estado.aba}/${janela.dataset.item}/gerar`, { method: "POST", corpo: { modo: dados.gerar } });
         avisar("Desenhando na sua placa… a imagem aparece aqui.");
         await acompanhar();
+    } else if (dados.capa) {
+        const ep = estado.episodio;
+        const feita = await api(`${base()}/episodios/${ep.id}/capa`, { method: "POST", corpo: { proxima: dados.capa === "proxima" } });
+        ep.capa_social = ep.capa = feita.capa_social;
+        await recarregar();
+        avisar("Capa pronta.");
     } else if (alvo.hasAttribute("data-original")) {
         aplicar(await api(`${base()}/${estado.aba}/${janela.dataset.item}/original`, { method: "POST" }));
         pintar();
@@ -826,10 +889,21 @@ async function aoClicar(evento) {
     } else if (alvo.hasAttribute("data-salvar")) {
         await salvarEpisodio();
         avisar("Roteiro salvo.");
+    } else if (alvo.hasAttribute("data-alongar")) {
+        const ep = await salvarEpisodio();
+        if (!ep.validacao.ok) return;
+        await api(`${base()}/episodios/${ep.id}/alongar`, { method: "POST" });
+        await acompanhar();
+        pintar();
     } else if (alvo.hasAttribute("data-produzir")) {
         const ep = await salvarEpisodio();
         if (!ep.validacao.ok) return;
         await api(`${base()}/episodios/${ep.id}/produzir`, { method: "POST" });
+        await acompanhar();
+        pintar();
+    } else if (alvo.hasAttribute("data-produzir-todos")) {
+        if (!confirm("Pôr na fila todos os episódios sem vídeo? São horas de placa: deixe o computador ligado.")) return;
+        await api(`${base()}/produzir-todos`, { method: "POST" });
         await acompanhar();
         pintar();
     } else if (alvo.hasAttribute("data-remover-ep")) {

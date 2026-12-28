@@ -34,19 +34,47 @@ h1, h2, .brand h1, .card-header h2, .side-head h2, .panel-head h2 {
 }
 :focus-visible { outline: 2px solid var(--warn); outline-offset: 2px; }
 
-.topbar, .ed-topbar, body.editor-body .ed-topbar {
-    background: rgba(9, 10, 18, 0.72); backdrop-filter: blur(18px); border-bottom: 1px solid var(--border);
+/* o mesmo cabeçalho do Início e das Séries */
+.nav {
+    position: sticky; top: 0; z-index: 40; display: flex; align-items: center; gap: 26px; flex: none;
+    padding: 14px 32px; border-bottom: 1px solid var(--border);
+    background: rgba(9, 10, 18, 0.72); backdrop-filter: blur(18px);
 }
-.topbar { max-width: none; padding: 14px 32px; position: sticky; top: 0; z-index: 30; margin-bottom: 14px; }
+.marca { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--text); font: 400 19px "Archivo Black", sans-serif; }
+.marca span { display: grid; }
+.nav-status { margin-left: auto; display: flex; align-items: center; gap: 10px; min-width: 0; }
+.nav-status .status { max-width: 42vw; }
+
+/* a faixa que abre cada página, como nas Séries */
+.pagina { max-width: 1500px; margin: 20px auto 6px; padding: 0 24px; }
+.faixa {
+    position: relative; overflow: hidden; display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 18px; border: 1px solid var(--border); border-radius: 26px; padding: 28px 30px;
+    background: linear-gradient(115deg, rgba(124, 92, 255, .24), rgba(255, 95, 162, .14) 55%, rgba(255, 181, 71, .08));
+}
+.faixa h1 { font-size: 34px; line-height: 1.1; margin: 0; }
+.faixa p { margin: 8px 0 0; color: var(--muted); font-size: 14.5px; }
+.faixa .acoes { display: flex; gap: 10px; flex-wrap: wrap; }
+.ed-faixa { flex: none; flex-wrap: nowrap; justify-content: flex-start; gap: 20px; margin: 10px 14px 0; padding: 11px 18px; border-radius: 18px; }
+.ed-faixa h1 { font-size: 21px; }
+body.editor-body { font-size: 13.5px; }
+.ed-shell .side-head h2 { font-size: 13px; }
+
 .brand-mark { display: grid; filter: none; }
 .logo { border-radius: 10px; filter: drop-shadow(0 0 10px rgba(255, 95, 162, .55)); }
 .logo .a-pisca { transform-box: fill-box; transform-origin: center; animation: piscar 2.4s ease-in-out infinite; }
 @keyframes piscar { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(.55); opacity: .45; } }
 .nav-links { display: flex; gap: 4px; flex: none; }
-.nav-links a { text-decoration: none; padding: 6px 13px; border-radius: 999px; color: var(--muted); font-weight: 500; font-size: 13px; }
+.nav-links a { text-decoration: none; padding: 7px 14px; border-radius: 999px; color: var(--muted); font-weight: 500; font-size: 14.5px; }
 .nav-links a:hover { color: var(--text); background: rgba(255, 255, 255, .065); }
 .nav-links a.ativo { color: var(--text); background: rgba(255, 255, 255, .09); }
-.topbar .brand p, .ed-topbar .brand p { white-space: nowrap; }
+
+/* ferramentas e resultados com o mesmo respiro das outras telas */
+.upload-area { min-height: 190px; justify-content: center; }
+.results-card .result-media { height: 230px; }
+.result-item { border-radius: 16px; transition: transform .2s, box-shadow .25s, border-color .2s; }
+.result-item:hover { transform: translateY(-4px); box-shadow: 0 18px 44px rgba(0, 0, 0, .45), 0 0 40px rgba(124, 92, 255, .22); }
+.card-header h2 { font-size: 17px; }
 
 .card, .panel {
     background: rgba(255, 255, 255, 0.035); border: 1px solid var(--border); border-radius: var(--radius);
@@ -90,6 +118,4 @@ select option { background: #171828; }
 @keyframes saltar { 50% { transform: translateY(-3px) scale(1.08); } }
 i[data-ic] { font-style: normal; display: inline-grid; place-items: center; }
 
-@media (max-width: 1500px) { .ed-topbar .brand p { display: none; } }
-@media (max-width: 1180px) { .ed-topbar .brand h1 { display: none; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }

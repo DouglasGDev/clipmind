@@ -469,3 +469,7 @@ body::before { inset: -12%; animation: aurora 22s ease-in-out infinite alternate
 .marcar input { width: auto; }
 .cena .quadro { position: relative; }
 .cena .quadro .plano { position: absolute; left: 6px; bottom: 6px; padding: 2px 8px; border-radius: 999px; background: rgba(8,9,16,.72); color: #fff; font-size: 10px; letter-spacing: .02em; }
+
+/* a fila de produção da série */
+.fila-producao { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; padding: 18px 22px; margin-bottom: 22px; }
+.fila-producao h3 { font-size: 16px; margin-bottom: 4px; }

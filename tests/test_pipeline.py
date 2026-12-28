@@ -1191,7 +1191,7 @@ def test_renderizar_monta_a_linha_do_nucleo_remotio(tmp_path, monkeypatch):
         str(arquivo),
         "--format",
         "youtube-1080",
-        str(tmp_path / "output" / "Meu-Short_youtube-1080.mp4"),
+        str(tmp_path / "output" / "Meu-Short_youtube-1080.novo.mp4"),
     ]
     assert saida.name == "Meu-Short_youtube-1080.mp4"
 
@@ -1224,7 +1224,7 @@ def test_renderizar_normaliza_o_loudness_depois_do_render(tmp_path, monkeypatch)
     saida = pl.renderizar(arquivo, formato="shorts")
 
     assert saida.name == "Meu-Short_shorts.mp4"
-    assert chamados == [saida]
+    assert chamados == [saida.with_name("Meu-Short_shorts.novo.mp4")]
 
 
 def test_renderizar_nao_perde_o_render_quando_a_entrega_falha(tmp_path, monkeypatch):
@@ -1266,7 +1266,29 @@ def test_renderizar_usa_a_saida_pedida_e_nao_o_nome_calculado(tmp_path, monkeypa
 
     monkeypatch.setattr(pl.subprocess, "run", rodar)
     assert pl.renderizar(arquivo, formato="shorts", saida=alvo, normalizar=False) == alvo
-    assert chamado["args"][-1] == str(alvo)
+    assert chamado["args"][-1] == str(alvo.with_name("custom.novo.mp4"))
+    assert alvo.read_bytes() == b"x"
+
+
+def test_video_novo_nao_se_perde_quando_o_anterior_esta_aberto(tmp_path, monkeypatch):
+    """No Windows, o episódio no player trava a substituição do arquivo."""
+    antigo, novo = tmp_path / "ep.mp4", tmp_path / "ep.novo.mp4"
+    antigo.write_bytes(b"antigo")
+    (tmp_path / "ep_v2.mp4").write_bytes(b"de uma vez anterior")
+    novo.write_bytes(b"novo")
+    trocar = pl.os.replace
+
+    def preso(origem, destino):
+        if Path(destino) == antigo:
+            raise PermissionError("em uso")
+        trocar(origem, destino)
+
+    monkeypatch.setattr(pl.os, "replace", preso)
+    publicado = pl._publicar(novo, antigo, tentativas=2, espera=0)
+
+    assert publicado.name == "ep_v3.mp4"
+    assert publicado.read_bytes() == b"novo"
+    assert antigo.read_bytes() == b"antigo"
 
 
 def test_renderizar_detecta_render_que_nao_gerou_arquivo(tmp_path, monkeypatch):

@@ -96,7 +96,7 @@ series/<serie>/
 ├── cenarios/             imagem de cada lugar
 └── episodios/
     ├── ep001.md          roteiro, editável à mão
-    └── ep001/            vozes, quadros, planos, improviso.json e resultado.json
+    └── ep001/            vozes, quadros, planos e resultado.json
 ```
 
 A pasta `series/` é do usuário e fica fora do git.
@@ -106,8 +106,9 @@ A pasta `series/` é do usuário e fica fora do git.
 | escrever o episódio com a memória da série | `engine/serie.py` |
 | voz por personagem e narrador | [`engine/vozes.py`](../engine/vozes.py) |
 | plano de câmera de cada fala | [`engine/decupagem.py`](../engine/decupagem.py) |
-| planos sem fala para a duração pedida | [`engine/improviso.py`](../engine/improviso.py) |
 | quadros, movimento e boca | [`engine/video_ia.py`](../engine/video_ia.py) |
+| instalação por tipo de máquina | [`engine/instalar.py`](../engine/instalar.py), [`engine/modelos.json`](../engine/modelos.json) |
+| ambiente, rádio e sons das ações | [`engine/som.py`](../engine/som.py) |
 | qualidade: planos parados ou com deriva de cor | [`engine/qualidade_visual.py`](../engine/qualidade_visual.py) |
 | fila e API da tela `/series` | [`engine/serie_api.py`](../engine/serie_api.py) |
 

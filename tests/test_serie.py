@@ -11,9 +11,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from engine import comfy
-from engine import improviso
 from engine import serie as sr
+from engine import decupagem
 from engine import serie_api
+from engine import som
 from engine import traducao
 from engine import video_ia
 from engine import vozes
@@ -52,6 +53,7 @@ def isolada(tmp_path, monkeypatch):
     monkeypatch.setattr(traducao, "para_ingles", lambda textos, *a, **k: list(textos))
     monkeypatch.setattr(comfy, "subir", lambda *a, **k: None)
     monkeypatch.setattr(comfy, "no_ar", lambda: False)
+    monkeypatch.setattr(som, "disponivel", lambda: False)
     return tmp_path
 
 
@@ -154,6 +156,52 @@ def test_episodio_no_formato_padrao_e_lido_e_reescrito_igual():
     assert de_novo["cenas"] == lido["cenas"]
 
 
+def test_objeto_da_serie_entra_na_cena_e_volta_igual():
+    serie = _serie()
+    serie.adicionar_objeto("Tesoura da Sorte", "golden scissors with a red ribbon")
+    texto = EPISODIO.replace("Em cena: texugo, Dona Coruja", "Em cena: texugo, Dona Coruja\nObjetos: Tesoura da Sorte")
+    lido = sr.ler_episodio(texto, serie)
+    assert lido["cenas"][0]["objetos"] == ["tesoura-da-sorte"]
+    de_novo = sr.ler_episodio(sr.escrever_episodio(lido, serie), serie)
+    assert de_novo["cenas"] == lido["cenas"]
+    with pytest.raises(sr.SerieError, match="não está na série"):
+        sr.ler_episodio(texto.replace("Objetos: Tesoura da Sorte", "Objetos: varinha"), serie)
+
+
+def test_api_guarda_objetos_como_elenco(cliente):
+    cliente.post("/api/series", json={"nome": "Barbearia"})
+    base = "/api/series/barbearia"
+    corpo = {"nome": "Troféu", "descricao": "a golden trophy cup"}
+    criado = cliente.post(f"{base}/objetos", json=corpo)
+    assert criado.status_code == 200
+    assert [o["id"] for o in criado.json()["serie"]["objetos"]] == ["trofeu"]
+    assert cliente.post(f"{base}/objetos", json=corpo).status_code == 409
+    assert cliente.delete(f"{base}/objetos/trofeu").json()["serie"]["objetos"] == []
+
+
+def test_capa_usa_um_quadro_do_episodio_e_troca_quando_pedido(tmp_path):
+    from PIL import Image
+
+    from engine import capa
+
+    cenas = tmp_path / "cenas"
+    cenas.mkdir()
+    for nome, cor in (("quadro_01.png", "red"), ("quadro_02.png", "blue")):
+        Image.new("RGB", (72, 128), cor).save(cenas / nome)
+    (cenas / "planos.json").write_text(
+        '[{"quadro": "quadro_01.png", "plano": "Plano geral"}, {"quadro": "quadro_02.png", "plano": "Close"}]',
+        encoding="utf-8",
+    )
+    feita = capa.gerar(tmp_path, "Barbearia do Texugo", 3, "A Grande Final", copia=tmp_path / "v_capa.jpg")
+    with Image.open(feita) as img:
+        assert img.size == (1080, 1920)
+        azul = img.getpixel((60, 120))  # o close vai na frente do plano geral
+    assert azul[2] > azul[0] and (tmp_path / "v_capa.jpg").is_file()
+    capa.gerar(tmp_path, "Barbearia do Texugo", 3, "A Grande Final", proxima=True)
+    with Image.open(feita) as img:
+        assert img.getpixel((60, 120))[0] > 200
+
+
 def test_acao_da_cena_e_de_cada_personagem_sobrevivem_a_ida_e_volta():
     serie = _serie()
     texto = EPISODIO.replace(
@@ -244,64 +292,68 @@ def test_tempo_do_video_fica_no_topo_do_roteiro_e_pode_sair():
         sr.definir_duracao(serie, arquivo.stem, "4:00")
 
 
-def test_planos_sem_fala_esticam_o_episodio_ate_o_tempo_pedido():
-    episodio = {"cenas": [
-        {"falas": [{"quem": "texugo", "texto": "a"}, {"quem": "dona-coruja", "texto": "b"}]},
-        {"falas": [{"quem": "texugo", "texto": "c"}]},
+def test_tempo_pedido_vira_conta_de_falas():
+    assert sr.tamanho_do_roteiro(45, 5) == (5, 18)
+    assert sr.tamanho_do_roteiro(60, 5) == (5, 24)
+    cenas, falas = sr.tamanho_do_roteiro(120, 5)
+    assert cenas == 10 and falas == 48, "episódio longo ganha cenas, não só falas empilhadas"
+    assert sr.tamanho_do_roteiro(15, 5) == (3, 6)
+
+
+def _resposta_de_falas(por_cena: int, cenas: int):
+    return {"cenas": [
+        {"falas": [{"quem": "texugo" if i % 2 else "dona-coruja", "texto": f"fala {c} {i} mais"}
+                   for i in range(por_cena)]}
+        for c in range(cenas)
     ]}
-    duracoes = [[2.0, 2.0], [3.0]]
-    justo = sr.marcar_tempos(episodio, duracoes)
-    cenas = sr.esticar(episodio, duracoes, 60)
-
-    assert cenas[-1]["inicio"] + cenas[-1]["duracao"] == pytest.approx(60, abs=0.05)
-    assert sum(c["duracao"] for c in justo) < 10
-    for cena in cenas:
-        assert cena["silenciosos"][0], "a cena se alonga antes de chegar na primeira fala"
-        assert sum(s for s, _ in cena["trechos"]) == pytest.approx(cena["duracao"], abs=0.01)
-        for (segundos, orador), mudo, texto in zip(
-            cena["trechos"], cena["silenciosos"], cena["textos"]
-        ):
-            assert segundos <= sr.video_ia.PLANO_MAX + 0.01
-            assert not mudo or (orador, texto) == ("", "")
-        for antes, depois in zip(cena["falas"], cena["falas"][1:]):
-            assert antes["inicio"] + antes["duracao"] < depois["inicio"]
-    # sem tempo pedido, ou com um tempo que as falas já passam, nada muda
-    assert sr.esticar(episodio, duracoes, 0) == justo
-    assert sr.esticar(episodio, duracoes, 5) == justo
 
 
-def test_planos_inventados_ficam_guardados_e_o_rodizio_cobre_a_falta_do_llm(tmp_path, monkeypatch):
-    pedidos = []
+def test_alongar_escreve_mais_falas_sem_mexer_no_que_se_ve(monkeypatch):
+    serie = _serie()
+    arquivo = serie.proximo_episodio()
+    arquivo.parent.mkdir(parents=True, exist_ok=True)
+    arquivo.write_text(EPISODIO, encoding="utf-8")
+    antes = sr.ler_episodio(EPISODIO, serie)
+    pedidos: list[str] = []
 
     def chat_json(**kwargs):
         pedidos.append(kwargs["user"])
-        return {"planos": [
-            {"tipo": "detalhe", "fazendo": [{"quem": "texugo", "o_que": "oiling the scissors"}],
-             "o_que": "her hands oil the scissors", "movimento": "a drop falls"},
-            {"tipo": "objeto", "fazendo": [], "o_que": "a comb in a jar", "movimento": ""},
-            {"tipo": "acao", "fazendo": [], "o_que": "ninguém fazendo nada", "movimento": ""},
-        ]}
+        return _resposta_de_falas(8, len(antes["cenas"]))
 
-    monkeypatch.setattr(improviso.llm, "chat_json", chat_json)
-    monkeypatch.setattr(improviso.llm, "com_formato_garantido", lambda *a, **k: None)
-    monkeypatch.setattr(improviso.llm, "sem_ocupar_a_placa", lambda _p: contextlib.nullcontext())
-    cena = {"acao": "cutting hair", "poses": {}, "personagens": ["texugo"], "aparencias": {},
-            "falas": ["texugo: oi"], "lugar": "", "visual": ""}
-    arquivo = tmp_path / "improviso.json"
+    monkeypatch.setattr(sr.llm, "chat_json", chat_json)
+    monkeypatch.setattr(sr.llm, "com_formato_garantido", lambda *a, **k: None)
+    monkeypatch.setattr(sr.llm, "sem_ocupar_a_placa", lambda _p: contextlib.nullcontext())
+    monkeypatch.setattr(sr.comfy, "no_ar", lambda *a, **k: False)
 
-    primeiro = improviso.planos_silenciosos([cena], [2], arquivo)
-    assert [p["tipo"] for p in primeiro[0]] == ["detalhe", "objeto"]
-    assert improviso.planos_silenciosos([cena], [1], arquivo)[0] == primeiro[0][:1]
-    assert len(pedidos) == 1, "o que já foi inventado não é pedido de novo"
+    assert sr.alongar_com_llm(serie, "1", 40) == arquivo
+    depois = sr.ler_episodio(arquivo.read_text(encoding="utf-8"), serie)
 
-    def fora_do_ar(**_kwargs):
-        raise RuntimeError("sem servidor")
+    assert depois["duracao"] == 40
+    assert [len(c["falas"]) for c in depois["cenas"]] == [8] * len(antes["cenas"])
+    for velha, nova in zip(antes["cenas"], depois["cenas"]):
+        for campo in ("visual", "movimento", "cenario", "acao", "poses", "em_cena"):
+            assert nova.get(campo) == velha.get(campo), campo
+    assert arquivo.with_suffix(".bak").read_text(encoding="utf-8") == EPISODIO
+    assert serie.episodios() == [arquivo], "a cópia não vira episódio"
+    assert "O que já aconteceu" not in pedidos[0], "o próprio episódio não é passado"
 
-    monkeypatch.setattr(improviso.llm, "chat_json", fora_do_ar)
-    avisos: list[str] = []
-    planos = improviso.planos_silenciosos([cena], [5], arquivo, avisos.append)[0]
-    assert len(planos) == 5 and planos[:2] == primeiro[0]
-    assert any("não respondeu" in a for a in avisos)
+    with pytest.raises(sr.SerieError, match="tempo maior"):
+        sr.alongar_com_llm(serie, "1", 5)
+
+
+def test_alongar_recusa_quando_o_llm_nao_escreve_mais(monkeypatch):
+    serie = _serie()
+    arquivo = serie.proximo_episodio()
+    arquivo.parent.mkdir(parents=True, exist_ok=True)
+    arquivo.write_text(EPISODIO, encoding="utf-8")
+    monkeypatch.setattr(sr.llm, "chat_json", lambda **_k: {"cenas": []})
+    monkeypatch.setattr(sr.llm, "com_formato_garantido", lambda *a, **k: None)
+    monkeypatch.setattr(sr.llm, "sem_ocupar_a_placa", lambda _p: contextlib.nullcontext())
+    monkeypatch.setattr(sr.comfy, "no_ar", lambda *a, **k: False)
+
+    with pytest.raises(sr.SerieError, match="não escreveu"):
+        sr.alongar_com_llm(serie, "1", 60)
+    assert arquivo.read_text(encoding="utf-8") == EPISODIO
 
 
 # --------------------------------------------------------------- produção
@@ -355,7 +407,7 @@ def test_producao_monta_a_timeline_com_uma_voz_e_uma_cor_por_fala(
     assert (episodio.parent / episodio.stem / "resultado.json").is_file()
 
 
-def test_producao_com_tempo_pedido_entrega_o_video_nesse_tempo(isolada, monkeypatch):
+def test_producao_nao_enche_o_tempo_pedido_com_silencio(isolada, monkeypatch):
     serie = _serie()
     episodio = serie.proximo_episodio()
     episodio.write_text(EPISODIO, encoding="utf-8")
@@ -381,22 +433,19 @@ def test_producao_com_tempo_pedido_entrega_o_video_nesse_tempo(isolada, monkeypa
             clipes.append(destino)
         return clipes
 
-    def inventar(cenas, quantos, arquivo, avisar=print, modelo=""):
-        return [improviso.rodizio(c, n) for c, n in zip(cenas, quantos)]
-
     monkeypatch.setattr(vozes, "sintetizar", sintetizar)
     monkeypatch.setattr(video_ia, "gerar_filme", gerar_filme)
-    monkeypatch.setattr(improviso, "planos_silenciosos", inventar)
     monkeypatch.setattr(sr.Serie, "desenhar", lambda self, *a, **k: None)
     loja = ProjectStore(root=isolada / "projects")
 
-    resumo = sr.produzir(serie, "1", store=loja, render=False, avisar=lambda _t: None)
+    avisos: list[str] = []
 
-    assert resumo["duracao"] == pytest.approx(40, abs=0.1)
-    assert sum(recebidos["duracoes"]) == pytest.approx(40, abs=0.1)
+    resumo = sr.produzir(serie, "1", store=loja, render=False, avisar=avisos.append)
+
+    assert resumo["duracao"] < 30, "o vídeo dura o que as falas durarem"
     for cena in recebidos["roteiro"]["cenas"]:
-        assert len(cena["respiros"]) == len(cena["trechos"])
-        assert cena["respiros"][0], "a cena abre num plano sem fala"
+        assert all(texto for texto in cena["textos"]), "nenhum trecho sem fala"
+    assert any("escreva mais falas" in a for a in avisos)
 
 
 def test_roteiro_do_llm_respeita_a_biblia_e_sai_no_formato_padrao(monkeypatch):
@@ -633,3 +682,55 @@ def test_plano_parado_e_apontado_para_conferir(tmp_path):
         '[{"clipe": "bruto_02.mp4", "parado": true}]', encoding="utf-8"
     )
     assert sr.planos_a_conferir(tmp_path) == []
+
+    # sobra de um corte mais longo, fora do mapa: não é deste vídeo
+    (cenas / "bruto_03.mp4").write_bytes((cenas / "bruto_02.mp4").read_bytes())
+    assert sr.planos_a_conferir(tmp_path) == []
+
+
+def test_elenco_grande_so_desenha_e_grava_quem_o_episodio_usa(isolada, monkeypatch):
+    serie = _serie()
+    for extra in ("carteiro", "padeira", "vizinho", "gari"):
+        serie.adicionar_personagem(extra, f"a {extra} character")
+    serie.proximo_episodio().write_text(EPISODIO, encoding="utf-8")
+    visto: dict = {}
+
+    def sintetizar(texto, destino, voz="", tom=0.0, ritmo=1.0):
+        _wav(Path(destino), 1.0)
+        return {"path": Path(destino), "duracao": 1.0, "palavras": []}
+
+    class Basta(Exception):
+        pass
+
+    def gerar_filme(roteiro, *a, **k):
+        visto["elenco"] = [p["nome"] for p in roteiro["personagens"]]
+        raise Basta
+
+    monkeypatch.setattr(vozes, "sintetizar", sintetizar)
+    monkeypatch.setattr(video_ia, "gerar_filme", gerar_filme)
+    monkeypatch.setattr(sr.Serie, "desenhar", lambda self, personagens, *a, **k:
+                        visto.__setitem__("desenhados", list(personagens)))
+
+    with pytest.raises(Basta):
+        sr.produzir(serie, "1", store=ProjectStore(root=isolada / "projects"), render=False,
+                    avisar=lambda _t: None)
+
+    assert len(serie.dados["personagens"]) == 6
+    assert sorted(visto["elenco"]) == sorted(visto["desenhados"]) == ["dona-coruja", "texugo"]
+
+
+def test_elenco_grande_nao_corta_quem_fala_nem_empilha():
+    serie = sr.Serie.criar("Praça", "vizinhos")
+    nomes = ["ana", "beto", "caio", "duda", "eva", "fabio"]
+    for nome in nomes:
+        serie.adicionar_personagem(nome, f"a {nome} character")
+    cena = {"visual": "a square", "acao": "", "poses": {}, "em_cena": ["ana"],
+            "falas": [{"quem": q, "texto": "oi"} for q in ("ana", "beto", "caio", "duda")]}
+
+    # o quarto a falar continua na cena: o limite de três é de cada plano
+    assert sr._elenco_da_cena(serie, cena) == ["ana", "beto", "caio", "duda"]
+
+    estado = decupagem.Estado({n: f"a {n} character" for n in nomes[:5]})
+    for presentes in (["ana", "beto", "caio"], ["duda", "caio", "ana"], ["eva", "duda", "beto"]):
+        estado.posicionar(presentes)
+        assert len({estado.lado(p)[0] for p in presentes}) == len(presentes)

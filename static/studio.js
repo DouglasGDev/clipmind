@@ -15,8 +15,13 @@ const NOMES_VOZ = {
     "piper:pt_BR-faber-medium": "Faber · masculina",
     "piper:pt_BR-helena-medium": "Helena · feminina",
 };
-const nomeVoz = (id) => NOMES_VOZ[id]
-    || (id?.startsWith("qwen:") ? `Voz criada · ${id.slice(5).split("-").at(-1)}` : id);
+const nomeVoz = (id) => {
+    if (NOMES_VOZ[id]) return NOMES_VOZ[id];
+    if (id?.startsWith("qwen:")) return `Voz criada · ${id.slice(5).split("-").at(-1)}`;
+    if (!id?.startsWith("cb:")) return id;
+    const base = NOMES_VOZ[`piper:${id.slice(3)}`];
+    return base ? `${base.split(" ·")[0]} · fala natural` : `Voz gravada · ${id.split("-").at(-1)}`;
+};
 const NOMES_FORMATO = { vertical: "Vertical 9:16", horizontal: "Horizontal 16:9" };
 
 async function api(url, { method = "GET", corpo, formulario } = {}) {

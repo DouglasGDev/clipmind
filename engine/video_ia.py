@@ -10,7 +10,8 @@ Vídeo gerado por IA, um filme por vez e em fases.
    movimento de câmera da decupagem.
 
 No diálogo, o plano vem da `decupagem` (geral, médio, por cima do ombro, close, reação) e,
-onde a boca de quem fala aparece grande, o movimento sai do Wan 2.2 S2V, que ouve o áudio.
+onde alguém fala com o rosto à vista, o clipe sai do InfiniteTalk, que desenha a boca a
+partir do áudio; o Wan 2.2 S2V anima os outros planos.
 
 As fases não se misturam para a placa trocar de modelo uma vez só. Uma fala maior que um
 clipe vira dois ou mais **planos** com enquadramentos diferentes — um corte de verdade,
@@ -19,6 +20,7 @@ nunca o mesmo clipe tocado de ida e volta.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass, field
 from math import ceil
@@ -57,6 +59,9 @@ ENQUADRAMENTOS = (
 NEGATIVO = "static, frozen, blurry, distorted, extra limbs, text, subtitles, watermark"
 # Sincronia labial: o S2V gera menor que o quadro e o acabamento amplia
 GERACAO_FALA = {"vertical": (480, 864), "horizontal": (864, 480)}
+# O S2V abre cada clipe borrado (pano e mãos "surgindo"): esses quadros a mais são jogados fora
+GUARDA_FALA = 8
+BOCA_NA_FALA = " The mouth or beak opens and closes with every word, in time with the voice."
 # Movimento de câmera feito no acabamento: determinístico, sem inventar nada na cena
 APROXIMACAO = 0.07
 
@@ -69,14 +74,14 @@ class Plano:
     pedido_movimento: str
     personagens: list = field(default_factory=list)
     cenario: str = ""
+    objetos: list = field(default_factory=list)
     chave: str = ""  # planos com a mesma chave partem do mesmo quadro
     tipo: str = ""  # plano da decupagem (só no diálogo)
     camera: str = ""  # "aproxima", "afasta" ou "desliza", aplicado no acabamento
-    boca: bool = False  # a boca de quem fala está grande no quadro: sincronizar com a voz
+    boca: bool = False  # um rosto à vista, o de quem fala: a boca sai do InfiniteTalk
     anima: bool = True  # falso: lugar vazio, o quadro parado ganha só o movimento de câmera
     orador: str = ""
     inicio: float = 0.0  # onde o plano começa dentro da cena, em segundos
-    silencioso: bool = False  # plano sem fala, criado para o vídeo chegar no tempo pedido
 
 
 def medidas(formato: str = "") -> dict:
@@ -104,6 +109,28 @@ def fala_disponivel() -> bool:
     return comfy.tem_modelo("UNETLoader", "unet_name", grafos.FALA_MODELO) and comfy.tem_modelo(
         "AudioEncoderLoader", "audio_encoder_name", grafos.FALA_OUVIDO
     )
+
+
+def conversa_disponivel() -> bool:
+    """Os pesos do InfiniteTalk estão ao alcance do ComfyUI?"""
+    return all(comfy.tem_modelo(*item) for item in (
+        ("UNETLoader", "unet_name", grafos.CONVERSA_MODELO),
+        ("ModelPatchLoader", "name", grafos.CONVERSA_PATCH),
+        ("LoraLoaderModelOnly", "lora_name", grafos.CONVERSA_LORA),
+        ("AudioEncoderLoader", "audio_encoder_name", grafos.CONVERSA_OUVIDO),
+        ("CLIPVisionLoader", "clip_name", grafos.CONVERSA_VISAO),
+    ))
+
+
+def movimento_disponivel() -> bool:
+    """O Wan 2.2 5B, que anima quando a máquina não tem o S2V."""
+    return comfy.tem_modelo("UNETLoader", "unet_name", grafos.WAN_MODELO)
+
+
+def quadros_de_conversa(segundos: float) -> int:
+    """Quadros do InfiniteTalk a 25 fps (4n+1) que cobrem o plano."""
+    quadros = max(QUADROS_MIN, ceil(segundos * grafos.CONVERSA_FPS - 1e-6))
+    return (quadros - 1 + 3) // 4 * 4 + 1
 
 
 def quadros_de_fala(segundos: float) -> int:
@@ -173,25 +200,31 @@ def _lugar(imagem: int, cenario: str, cenarios: dict) -> str:
     )
 
 
+def _aderecos(primeira: int, ids: list, objetos: dict) -> str:
+    """O pedido que põe cada objeto no quadro, apontando a imagem de referência dele."""
+    return " ".join(
+        # "bem visível" punha o objeto flutuando na frente do personagem, e em dobro
+        f"The object from image {i} ({objetos[ident]}), with exactly the same design, resting "
+        "on the counter or a piece of furniture behind the characters, small, not held by anyone, "
+        "only one of it."
+        for i, ident in enumerate(ids, primeira)
+    )
+
+
 def _planos_de_dialogo(
     numero: int, cena: dict, estado: "decupagem.Estado", nomes: list, cenario: str,
-    cenarios: dict, composicao: str, estilo: str,
+    cenarios: dict, composicao: str, estilo: str, objetos: Optional[dict] = None,
 ) -> list[Plano]:
     """Um plano por trecho de fala, escolhido pela decupagem de novela."""
     lugar = cenario or (next(iter(cenarios)) if len(cenarios) == 1 else "")
     textos = cena.get("textos") or []
-    respiros = cena.get("respiros") or []  # o plano sem fala de cada trecho, ou None
     planos, inicio = [], 0.0
     for posicao, (total, orador) in enumerate(cena["trechos"]):
         orador = orador if orador in estado.elenco else ""
         presentes = list(dict.fromkeys(([orador] if orador else []) + nomes))[:MAX_PERSONAGENS]
         texto = textos[posicao] if posicao < len(textos) else ""
-        silencio = respiros[posicao] if posicao < len(respiros) else None
         for parte, segundos in enumerate(dividir_em_planos(total)):
-            t = decupagem.respiro(
-                estado, silencio, nomes[:MAX_PERSONAGENS], lugar, indice=len(planos) + numero,
-                base=cena.get("poses"),
-            ) if silencio else decupagem.tomada(
+            t = decupagem.tomada(
                 estado, orador, presentes, texto, lugar, continuacao=parte > 0,
                 visual=_frase(cena.get("visual") or ""),
                 acao=_frase(cena.get("acao") or ""),
@@ -199,25 +232,30 @@ def _planos_de_dialogo(
                 parado=bool(cena.get("parado")),
             )
             onde = _lugar(len(t.visiveis) + 1, lugar, cenarios)
+            # no close só cabe o rosto: o objeto fica para os planos abertos
+            usados = [] if t.tipo in ("Close", "Contra-plongée") else [
+                o for o in cena.get("objetos") or [] if o in (objetos or {})][:2]
+            aderecos = _aderecos(len(t.visiveis) + bool(lugar) + 1, usados, objetos or {})
             planos.append(Plano(
                 cena=numero,
                 segundos=segundos,
                 pedido_quadro=" ".join(filter(None, [
-                    t.pedido_quadro, onde, f"{composicao}, {estilo}. No text.",
+                    t.pedido_quadro, onde, aderecos, f"{composicao}, {estilo}. No text.",
                 ])),
                 pedido_movimento=f"{t.pedido_movimento} Smooth natural motion, {estilo}.",
                 personagens=t.visiveis,
                 cenario=lugar,
                 # mesma câmera, mesmo personagem, mesmo lugar: o mesmo quadro volta, como
                 # numa novela gravada em estúdio
-                chave=f"{t.tipo}|{'+'.join(t.visiveis)}|{lugar}",
+                chave=f"{t.tipo}|{'+'.join(t.visiveis)}|{lugar}"
+                + (f"|{'+'.join(usados)}" if usados else ""),
+                objetos=usados,
                 tipo=t.tipo,
                 camera=t.camera,
                 boca=t.boca,
                 anima=t.anima,
                 orador=orador,
                 inicio=inicio,
-                silencioso=bool(silencio),
             ))
             inicio += segundos
     return planos
@@ -229,6 +267,7 @@ def planejar(roteiro: dict, duracoes: list[float]) -> list[Plano]:
     composicao = medidas(roteiro.get("formato"))["composicao"]
     elenco = {p["nome"]: p["descricao"] for p in roteiro.get("personagens") or []}
     cenarios = {c["nome"]: c["descricao"] for c in roteiro.get("cenarios") or []}
+    objetos = {o["nome"]: o["descricao"] for o in roteiro.get("objetos") or []}
     planos: list[Plano] = []
     estado = decupagem.Estado(elenco)
     for numero, (cena, duracao) in enumerate(zip(roteiro["cenas"], duracoes), 1):
@@ -242,7 +281,7 @@ def planejar(roteiro: dict, duracoes: list[float]) -> list[Plano]:
             nomes = [n for n in elenco if n.lower() in visual.lower()]
         if cena.get("trechos"):
             planos += _planos_de_dialogo(
-                numero, cena, estado, nomes, cenario, cenarios, composicao, estilo,
+                numero, cena, estado, nomes, cenario, cenarios, composicao, estilo, objetos,
             )
             continue
         inicio = 0.0
@@ -254,11 +293,13 @@ def planejar(roteiro: dict, duracoes: list[float]) -> list[Plano]:
             )
             onde = _lugar(len(presentes) + 1, cenario, cenarios)
             enquadramento = ENQUADRAMENTOS[indice % len(ENQUADRAMENTOS)]
+            usados = [o for o in cena.get("objetos") or [] if o in objetos][:2]
+            aderecos = _aderecos(len(presentes) + bool(cenario) + 1, usados, objetos)
             planos.append(Plano(
                 cena=numero,
                 segundos=segundos,
                 pedido_quadro=" ".join(filter(None, [
-                    quem, onde, visual, enquadramento,
+                    quem, onde, aderecos, visual, enquadramento,
                     f"{composicao}, {estilo}. No text.",
                 ])),
                 pedido_movimento=" ".join(filter(None, [
@@ -266,6 +307,7 @@ def planejar(roteiro: dict, duracoes: list[float]) -> list[Plano]:
                 ])),
                 personagens=presentes,
                 cenario=cenario,
+                objetos=usados,
                 inicio=inicio,
             ))
             inicio += segundos
@@ -396,6 +438,31 @@ def acabar(
     return destino
 
 
+# sem dizer que é bicho, "a male peacock barber" saía como um homem fantasiado de pavão
+_BICHOS = re.compile(
+    r"\b(owl|badger|peacock|macaw|parrot|toucan|duck|chicken|hen|rooster|penguin|crow|eagle|goose|"
+    r"swan|flamingo|pigeon|dove|seagull|hawk|heron|bird|armadillo|capybara|dog|puppy|cat|kitten|"
+    r"fox|wolf|bear|rabbit|bunny|mouse|rat|squirrel|raccoon|otter|sloth|monkey|lion|tiger|jaguar|"
+    r"cow|bull|pig|horse|donkey|goat|sheep|deer|frog|toad|turtle|tortoise|lizard|alligator|"
+    r"crocodile|snake|elephant|giraffe|hippo|rhino|zebra|koala|panda|hedgehog|porcupine|beaver|"
+    r"skunk|mole|bat|fish|octopus|crab|bee|anteater|llama)\b(?!-)",
+    re.IGNORECASE,
+)
+_GENTE = re.compile(r"\b(man|woman|boy|girl|person|human|child|kid)\b", re.IGNORECASE)
+
+
+def _e_bicho(descricao: str) -> str:
+    achado = _BICHOS.search(descricao or "")
+    if not achado or _GENTE.search(descricao):
+        return ""
+    bicho = achado.group(1).lower()
+    # ave sem dizer das asas ganha braço e mão de gente (o galo saiu de pé descalço)
+    membros = (" Feathered wings instead of arms and bird feet with talons, no human hands or feet."
+               if decupagem.e_ave(bicho) else "")
+    return (f" An anthropomorphic {bicho}, not a human: the head, face, skin and body of a real "
+            f"{bicho}, dressed in clothes.{membros}")
+
+
 def desenhar_personagem(
     descricao: str, destino: Path, semente: int, estilo: str = ESTILO_PADRAO,
     cache: Optional[Path] = None,
@@ -403,7 +470,7 @@ def desenhar_personagem(
     """A ficha: corpo inteiro, fundo neutro — a referência que todo quadro recebe."""
     return comfy.rodar(grafos.grafo_imagem(
         f"Full body character design of {descricao}, standing, facing the viewer, plain light "
-        f"grey studio background, {estilo}. No text.",
+        f"grey studio background, {estilo}.{_e_bicho(descricao)} No text.",
         largura=LARGURA_FICHA, altura=ALTURA_FICHA, semente=semente,
     ), destino, cache=cache)
 
@@ -422,6 +489,18 @@ def padronizar_personagem(
     ), destino, cache=cache)
 
 
+def desenhar_objeto(
+    descricao: str, destino: Path, semente: int, estilo: str = ESTILO_PADRAO,
+    cache: Optional[Path] = None,
+) -> Path:
+    """O objeto sozinho, em fundo neutro: a referência que os quadros recebem."""
+    return comfy.rodar(grafos.grafo_imagem(
+        f"Product picture of {descricao}. A single object, centered, fully visible, on a plain "
+        f"light grey studio background, {estilo}. No people, no animals, no hands. No text.",
+        largura=LARGURA_FICHA, altura=ALTURA_FICHA, semente=semente,
+    ), destino, cache=cache)
+
+
 def desenhar_cenario(
     descricao: str, destino: Path, semente: int, estilo: str = ESTILO_PADRAO,
     cache: Optional[Path] = None, formato: str = "vertical",
@@ -434,6 +513,37 @@ def desenhar_cenario(
         f"{quadro['composicao'].lower()}, {estilo}. No text.",
         largura=largura, altura=altura, semente=semente,
     ), destino, cache=cache)
+
+
+def por_no_cenario(
+    arte: Path, objeto: str, destino: Path, semente: int, estilo: str = ESTILO_PADRAO,
+    cache: Optional[Path] = None, formato: str = "vertical",
+) -> Path:
+    """Acrescenta um objeto ao cenário que já existe, mantendo o resto do lugar."""
+    largura, altura = medidas(formato)["geracao"]
+    return comfy.rodar(grafos.grafo_imagem(
+        f"The same place as image 1: keep the walls, furniture, colors, lighting and camera "
+        f"angle exactly as they are. Only add one object: {objeto} Put it at one side of the "
+        f"room, at eye level. Empty place with no characters and no people, {estilo}. No text.",
+        largura=largura, altura=altura, semente=semente, referencias=[comfy.enviar(arte)],
+    ), destino, cache=cache)
+
+
+def _tentativas(pasta: Path) -> tuple[dict[int, int], dict[int, int]]:
+    """
+    Planos que saíram com defeito e pedem outra tentativa: `tentativas.json`, na pasta das
+    cenas. `"16": 1` anima de novo o plano 16; `"q16": 1` redesenha o quadro dele. Só a
+    semente do que foi pedido muda, então o resto sai do cache e o defeito não volta.
+    """
+    animar, desenhar = {}, {}
+    try:
+        lidas = json.loads((pasta / "tentativas.json").read_text(encoding="utf-8"))
+        for chave, vez in lidas.items():
+            alvo = desenhar if chave.startswith("q") else animar
+            alvo[int(chave.lstrip("q"))] = int(vez)
+    except (OSError, ValueError, AttributeError):
+        return {}, {}
+    return animar, desenhar
 
 
 def gerar_filme(
@@ -488,55 +598,79 @@ def gerar_filme(
                     estilo, cache, roteiro.get("formato") or "vertical",
                 )
             fundos[lugar["nome"]] = comfy.enviar(arquivo)
+        pecas: dict[str, str] = {}
+        for i, peca in enumerate(roteiro.get("objetos") or [], 1):
+            if not any(peca["nome"] in p.objetos for p in planos):
+                continue
+            arquivo = peca.get("imagem")
+            if not arquivo:
+                avisar(f"objeto: {peca['nome']}")
+                arquivo = desenhar_objeto(
+                    peca["descricao"], pasta / f"objeto_{i:02d}.png", semente + 80 + i, estilo, cache,
+                )
+            pecas[peca["nome"]] = comfy.enviar(arquivo)
 
+        _, redesenhar = _tentativas(pasta)
         quadros: list[Path] = []
         for i, plano in enumerate(planos, 1):
             avisar(f"quadro {i}/{len(planos)} (cena {plano.cena})")
             referencias = [fichas[n] for n in plano.personagens]
             if plano.cenario:
                 referencias.append(fundos[plano.cenario])
+            referencias += [pecas[o] for o in plano.objetos]
             quadros.append(comfy.rodar(grafos.grafo_imagem(
                 plano.pedido_quadro, largura=largura, altura=altura,
                 # mesmo personagem no mesmo lugar: mesmo quadro (e o cache reaproveita)
-                semente=semente + 100 + (crc32(plano.chave.encode()) % 997 if plano.chave else i),
+                semente=semente + 100 + (crc32(plano.chave.encode()) % 997 if plano.chave else i)
+                + 1000 * redesenhar.get(i, 0),
                 referencias=referencias,
             ), pasta / f"quadro_{i:02d}.png", cache=cache))
 
         som = [roteiro["cenas"][p.cena - 1].get("falas") or [] for p in planos]
-        sincronizar = [p.boca and bool(som[i]) for i, p in enumerate(planos)]
-        if any(sincronizar) and not fala_disponivel():
-            avisar("modelo de sincronia labial ausente: a boca vai mexer sem acompanhar a voz")
-            sincronizar = [False] * len(planos)
+        # InfiniteTalk desenha a boca de quem fala; o S2V anima o resto, e é o que menos
+        # deforma objetos
+        ouve = fala_disponivel()
+        conversa = conversa_disponivel()
+        falando = [conversa and p.boca and bool(som[i]) for i, p in enumerate(planos)]
+        anima = ouve or movimento_disponivel()
+        if not anima:
+            avisar("sem modelo de animação: cada plano é o quadro parado, com a câmera se movendo")
+        elif not conversa and any(p.boca and som[i] for i, p in enumerate(planos)):
+            avisar("InfiniteTalk ausente: a boca vai acompanhar mal a fala")
         brutos: list[Path] = [pasta / f"bruto_{i:02d}.mp4" for i in range(1, len(planos) + 1)]
-        # a semente dos planos de fala não muda quando entram planos sem fala entre eles: o
-        # que já foi gerado sai do cache
-        sementes, falados = [], 0
-        for plano in planos:
-            falados += not plano.silencioso
-            sementes.append(semente + (
-                500 + crc32(plano.pedido_quadro.encode()) % 997 if plano.silencioso
-                else 200 + falados
-            ))
-        # os planos com fala primeiro: a placa troca de modelo uma vez só
-        for i in sorted(range(len(planos)), key=lambda i: not sincronizar[i]):
+        outra, _ = _tentativas(pasta)
+        sementes = [semente + 200 + i + 1000 * outra.get(i, 0) for i in range(1, len(planos) + 1)]
+        larg, alt = GERACAO_FALA[roteiro.get("formato") or "vertical"]
+        # um modelo de cada vez: trocar entre os dois a cada plano recarrega dezenas de GB
+        for feito, i in enumerate(sorted(range(len(planos)), key=lambda i: falando[i]), 1):
             plano, numero = planos[i], i + 1
-            rotulo = "boca" if sincronizar[i] else "movimento"
-            avisar(f"{rotulo} {numero}/{len(planos)} (cena {plano.cena}, {plano.segundos:.1f}s)")
-            if not plano.anima:
+            rotulo = "fala" if falando[i] else "movimento"
+            avisar(f"{rotulo} {feito}/{len(planos)} (cena {plano.cena}, {plano.segundos:.1f}s)")
+            if not plano.anima or not (anima or falando[i]):
                 quadro_parado(quadros[i], brutos[i], plano.segundos)
                 continue
             imagem = comfy.enviar(quadros[i])
-            if sincronizar[i]:
-                quantos = quadros_de_fala(plano.segundos)
+            if falando[i]:
+                quantos = quadros_de_conversa(plano.segundos)
                 audio = audio_do_plano(
-                    som[i], plano.inicio, quantos / grafos.FALA_FPS,
+                    som[i], plano.inicio, quantos / grafos.CONVERSA_FPS,
                     pasta / f"som_{numero:02d}.wav",
                 )
-                larg, alt = GERACAO_FALA[roteiro.get("formato") or "vertical"]
+                grafo = grafos.grafo_conversa(
+                    imagem, comfy.enviar(audio), plano.pedido_movimento + BOCA_NA_FALA,
+                    largura=larg, altura=alt, quadros=quantos, semente=sementes[i],
+                )
+            elif ouve:
+                guarda = GUARDA_FALA / grafos.FALA_FPS
+                quantos = quadros_de_fala(plano.segundos + guarda)
+                audio = audio_do_plano(
+                    som[i], plano.inicio - guarda, quantos / grafos.FALA_FPS,
+                    pasta / f"som_{numero:02d}.wav",
+                )
                 grafo = grafos.grafo_fala(
                     imagem, comfy.enviar(audio), plano.pedido_movimento,
                     largura=larg, altura=alt, quadros=quantos, semente=sementes[i],
-                    negativo=NEGATIVO,
+                    negativo=NEGATIVO, descarte=GUARDA_FALA,
                 )
             else:
                 grafo = grafos.grafo_video(
