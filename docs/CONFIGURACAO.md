@@ -47,6 +47,11 @@ gravado, nunca o valor. A aba **IA** em `/editor` faz o mesmo pela tela.
 Por linha de comando o formato de saída não é imposto ao modelo: revise o roteiro
 antes de produzir.
 
+Os roteiros das séries têm fila própria (`llm.redatores`): com o `opencode` instalado, usam os
+modelos grátis dele mesmo que o provedor ativo seja local, e o modelo do PC fica de reserva. Um
+serviço de nuvem escolhido por você (OpenRouter, por exemplo) é respeitado. Os dados do OpenCode
+sem login ficam em `state/opencode-gratis`.
+
 ## Agentes de código
 
 A fonte das skills é `skills/`. As cópias lidas pelos agentes ficam em

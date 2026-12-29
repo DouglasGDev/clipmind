@@ -22,7 +22,7 @@ Quando o pedido fala em série, episódio, personagem que volta, voz por persona
 2. Elenco: `python -m engine.serie personagem <serie> "Nome" --descricao "appearance in English" --papel "jeito de falar" [--arte minha.png]`. Com `--arte` a sua imagem é a referência; `--padronizar` redesenha ela como ficha. Na tela, cada personagem e o narrador têm sotaque (São Paulo, Rio, Minas, Nordeste, Sul ou o da série) e podem copiar a voz de uma gravação de 10 a 20 s, com autorização de quem gravou.
 3. Cenários: `python -m engine.serie cenario <serie> nome --descricao "the place, in English" [--ambiente "how it sounds"] [--radio "instrumental music"]`. Com `--radio`, o cenário ganha um rádio visível que toca essa música.
 4. Ideias e rumo: `python -m engine.serie ideia <serie> "a coruja esconde um segredo"` e `historia <serie> --arco "para onde a série vai"`.
-5. Roteiro: `python -m engine.serie roteiro <serie> "a ideia de hoje" --segundos 45` (LLM local) ou `novo <serie>` para escrever à mão; depois `validar <serie> ep001`.
+5. Roteiro: `python -m engine.serie roteiro <serie> "a ideia de hoje" --segundos 70` (OpenCode grátis; o editor já revisa) ou `novo <serie>` para escrever à mão; depois `validar <serie> ep001`.
 6. Produzir: `python -m engine.serie produzir <serie> ep001` (para um vídeo maior, antes: `alongar <serie> ep001 --duracao 1:00`, que escreve mais falas). Sai `project.json` (v1 vídeo, a1 uma voz por fala, s1 legenda na cor de quem fala, t1 título) e o MP4.
 7. Tudo isso também está na interface: `python -m engine.server`, página `/series` (abas Episódios, História, Elenco, Cenários e Ajustes).
 
@@ -30,7 +30,9 @@ Quando o pedido fala em série, episódio, personagem que volta, voz por persona
 - Formato do episódio (`series/<id>/episodios/ep001.md`): `# Título`, `Resumo:`, `Gancho:`, `Ideia:`, `Evolução: Nome — o que mudou`, `Duração: 2:00` (opcional), depois `## Cena N: cenario`, `Visual:` (inglês), `Ação:` (inglês: o trabalho que se vê), `Ação <id>:` (o que cada personagem faz), `Movimento:` (inglês), `Som:` (inglês: o que se ouve das ações), `Em cena:`, `Objetos:` (até 2 ids de objetos da série) e as falas `NOME: fala`. `NARRADOR:` é o locutor.
 - Objetos (`python -m engine.serie objeto <serie> "Tesoura da sorte" "..."`): adereços com arte própria que voltam iguais e puxam a história. Entram nos planos abertos; no close só cabe o rosto.
 - Capa para postar: sai junto com o vídeo (`output/<serie>_<ep>_capa.jpg`, 1080×1920). `python -m engine.serie capa <serie> <ep> --proxima` troca o quadro.
-- Roteiro pela nuvem: `python -m engine.ai_provedores --usar opencode --modelo <provedor/modelo>` manda os textos pelo OpenCode (anexo, modo de planejamento, pasta vazia). Local só imagem, vídeo, voz, som e a tradução curta das descrições.
+- Quem escreve: os modelos grátis do OpenCode, sem login (anexo, modo de planejamento, pasta vazia); se todos falham, o modelo deste PC, menos com vídeo na placa. Local só imagem, vídeo, voz, som e a tradução curta das descrições.
+- Regras de envolvimento em `engine/envolvimento.py`: valem também para roteiro escrito à mão. Primeira fala no susto, de personagem que não é ave e com um objeto na mão; cada cena termina em piada, flagra ou pergunta; o mistério principal demora; a última fala é de um personagem, em ! ou ?. `python -m engine.serie melhorar <serie> ep007` relê e reforça um episódio pronto (o anterior fica em `.bak`).
+- `historia_secreta.md`, na pasta da série, guarda a verdade do mistério: o redator lê e não entrega. Atualize quando a história andar.
 - Vertical 1080×1920 (gerado em 704×1280; planos animados pelo S2V ou InfiniteTalk em 480×864) ou horizontal 1920×1080, 24 fps.
 - Cada plano tem no máximo 5 s; o plano troca quando muda quem fala.
 - O elenco não tem limite, e cada episódio desenha e grava só quem está no roteiro dele (`Em cena:` e as falas). Num plano aparecem no máximo 3. As vozes brasileiras instaladas são poucas: personagem novo pode repetir uma delas com outro tom.
@@ -73,7 +75,7 @@ Quando o pedido fala em série, episódio, personagem que volta, voz por persona
 - O sotaque por região muda o vocabulário do roteiro e o pedido de voz criada; ele não garante a pronúncia. Para o sotaque de uma pessoa de verdade, copie a voz de uma gravação dela.
 - A geração é lenta: minutos por plano na placa; cada fala de 3 s leva por volta de 7 min no InfiniteTalk e um episódio de 1 minuto passa de 2 h.
 - Sem os modelos Stable Audio 3, os trechos sem fala ficam em silêncio.
-- O LLM local não recebe o formato obrigatório quando roda por CLI; revise o roteiro antes de produzir.
+- O modelo não recebe o formato obrigatório quando roda por CLI; revise o roteiro antes de produzir.
 - Voz criada pela descrição pode puxar para o sotaque de Portugal; ouça antes de usar, ou fique com as vozes Kokoro e Piper em português do Brasil.
 - Não há publicação automática em rede social.
 

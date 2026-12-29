@@ -1,7 +1,7 @@
 """
 API HTTP da área "Séries": personagens, cenários, vozes, roteiros e produção.
 
-Tudo que ocupa a placa (arte, roteiro pelo LLM local, vídeo) entra numa fila de um
+Tudo que ocupa a placa (arte, roteiro por um LLM local, vídeo) entra numa fila de um
 trabalho por vez — dois modelos grandes juntos não cabem em 16 GB. O andamento é o que o
 próprio motor imprime; nada é estimado.
 """
@@ -58,6 +58,14 @@ def _pendentes() -> list[dict]:
     return [j for j in _TRABALHOS.values() if j["status"] in ("na fila", "rodando")]
 
 
+def _placa_ocupada() -> bool:
+    """Há trabalho de placa rodando ou na fila? Roteiro na nuvem não conta."""
+    return any(not j.get("na_nuvem") for j in _pendentes())
+
+
+sr.placa_ocupada = _placa_ocupada
+
+
 def _enfileirar(tipo: str, serie: str, alvo: str, fazer: Callable[[Callable], Any]) -> dict:
     with _TRAVA:
         for j in _pendentes():
@@ -73,7 +81,7 @@ def _enfileirar(tipo: str, serie: str, alvo: str, fazer: Callable[[Callable], An
             if len(_TRABALHOS) <= _GUARDADOS:
                 break
             _TRABALHOS.pop(antigo)
-    if tipo == "roteiro" and not llm.na_maquina():
+    if tipo == "roteiro" and not llm.na_maquina(llm.redatores()[0]):
         trabalho["na_nuvem"] = True
         _FILA_TEXTO.submit(_executar_na_nuvem, trabalho, fazer)
     else:
@@ -696,10 +704,9 @@ async def _novo_episodio(serie: sr.Serie, corpo: dict) -> dict:
         raise HTTPException(status_code=400, detail="`segundos` precisa estar entre 5 e 600")
 
     def fazer(avisar: Callable) -> dict:
-        avisar("o LLM local está escrevendo o episódio")
         destino = sr.escrever_com_llm(
             sr.Serie.abrir(sid), ideia, segundos,
-            ideias=None if escolhidas is None else [str(i) for i in escolhidas],
+            ideias=None if escolhidas is None else [str(i) for i in escolhidas], avisar=avisar,
         )
         return {"episodio": destino.stem}
 
@@ -732,7 +739,7 @@ async def duracao(sid: str, ep_id: str, corpo: dict):
 
 @router.post("/api/series/{sid}/episodios/{ep_id}/alongar")
 async def alongar(sid: str, ep_id: str):
-    """O LLM local escreve mais falas até o tempo escolhido; o que se vê não muda."""
+    """O redator escreve mais falas até o tempo escolhido; o que se vê não muda."""
     serie = _abrir(sid)
     episodio = _episodio(serie, ep_id)
     if not episodio["validacao"]["ok"]:
@@ -741,8 +748,26 @@ async def alongar(sid: str, ep_id: str):
         raise HTTPException(status_code=400, detail="Escolha o tempo do vídeo primeiro")
 
     def fazer(avisar: Callable) -> dict:
-        avisar("o LLM local está escrevendo mais falas")
-        sr.alongar_com_llm(sr.Serie.abrir(sid), ep_id)
+        avisar("o redator está escrevendo mais falas")
+        sr.alongar_com_llm(sr.Serie.abrir(sid), ep_id, avisar=avisar)
+        return {"episodio": ep_id}
+
+    return {"trabalho": _enfileirar("roteiro", sid, ep_id, fazer)}
+
+
+@router.post("/api/series/{sid}/episodios/{ep_id}/melhorar")
+async def melhorar(sid: str, ep_id: str):
+    """O editor relê o roteiro e o deixa mais envolvente; a versão anterior fica em `.bak`."""
+    episodio = _episodio(_abrir(sid), ep_id)
+    if not episodio["validacao"]["ok"]:
+        raise HTTPException(status_code=400, detail=episodio["validacao"]["erro"])
+    if (episodio["resultado"] or {}).get("video"):
+        raise HTTPException(
+            status_code=400, detail="Este episódio já tem vídeo pronto; o roteiro dele não muda."
+        )
+
+    def fazer(avisar: Callable) -> dict:
+        sr.melhorar_com_llm(sr.Serie.abrir(sid), ep_id, avisar=avisar)
         return {"episodio": ep_id}
 
     return {"trabalho": _enfileirar("roteiro", sid, ep_id, fazer)}

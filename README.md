@@ -21,7 +21,7 @@ animação e montagem, rodando na sua máquina.
 
 ```mermaid
 flowchart LR
-    A[Ideia] --> B[Roteiro<br/>LLM local]
+    A[Ideia] --> B[Roteiro<br/>OpenCode grátis ou LLM local]
     B --> C[Vozes<br/>Chatterbox · Piper · Kokoro · Qwen3-TTS]
     C --> D[Decupagem<br/>planos de câmera]
     D --> E[Quadros<br/>FLUX.2 klein]

@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -153,7 +154,7 @@ def _requisicao(
         raise LlError(f"Resposta do servidor LLM não é JSON: {dados[:200]!r}") from e
 
 
-def _executar(argv: list[str], limite: float) -> str:
+def _executar(argv: list[str], limite: float, ambiente: Optional[dict] = None) -> str:
     """
     Roda um CLI de IA e devolve o stdout; falha do processo vira LlError.
 
@@ -171,15 +172,21 @@ def _executar(argv: list[str], limite: float) -> str:
         )
     comando[0] = resolvido
     try:
-        processo = subprocess.run(
+        processo = subprocess.Popen(
             comando,
             stdin=subprocess.DEVNULL,  # uma CLI que pergunta algo falha, não trava
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=limite,
+            env={**os.environ, **ambiente} if ambiente else None,
         )
+        try:
+            saida, erros = processo.communicate(timeout=limite)
+        except BaseException:
+            _encerrar(processo)
+            raise
     except FileNotFoundError as e:
         if getattr(e, "winerror", None) == 206:
             raise LlError(
@@ -194,9 +201,26 @@ def _executar(argv: list[str], limite: float) -> str:
     except subprocess.TimeoutExpired:
         raise LlError(f"{argv[0]} não respondeu em {limite:g}s.") from None
     if processo.returncode != 0:
-        detalhe = (processo.stderr or processo.stdout or "").strip()[:400]
+        detalhe = _ANCSI.sub("", erros or saida or "").strip()[:400]
         raise LlError(f"{argv[0]} saiu com código {processo.returncode}: {detalhe or 'sem saída'}")
-    return processo.stdout or ""
+    return saida or ""
+
+
+def _encerrar(processo: subprocess.Popen) -> None:
+    """
+    Mata a CLI e os filhos dela.
+
+    No Windows o `opencode.cmd` só abre o `opencode.exe`: matar o primeiro deixava o segundo
+    rodando e segurando a saída, e o prazo de 5 min virava 8 (medido em 2026-12-28).
+    """
+    if os.name == "nt":
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(processo.pid)], capture_output=True, timeout=30,
+            )
+    processo.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        processo.communicate(timeout=10)
 
 
 def _roster_do_cli(p: Provedor) -> list[str]:
@@ -247,6 +271,8 @@ def escolher_modelo(modelo: str = "", p: Optional[Provedor] = None) -> str:
     """
     prov = provedor(p)
     alvo = (modelo or prov.modelo).strip()
+    if prov.id == "opencode" and e_gratis(alvo):
+        return alvo  # a lista do OpenCode leva segundos e às vezes estoura o prazo dela
     disponiveis = list_models(prov)
     if not disponiveis:
         if alvo and prov.tipo == "cli":
@@ -273,6 +299,8 @@ def escolher_modelo(modelo: str = "", p: Optional[Provedor] = None) -> str:
     exatos = [m for m in disponiveis if norma(m) == chave or norma(m).endswith("/" + chave)]
     if exatos:
         return exatos[0]
+    if prov.id == "lmstudio-cli" and alvo in _baixados_no_lms():
+        return alvo  # nome sem `/`: a tabela do `lms ls` não o entrega
     parciais = [m for m in disponiveis if chave in norma(m) or norma(m) in chave]
     if parciais:
         return parciais[0]
@@ -424,6 +452,108 @@ def na_maquina(p: Optional[Provedor] = None) -> bool:
     return prov.id.startswith("lmstudio") or prov.id == "ollama"
 
 
+# grátis no OpenCode, na ordem em que se tenta. Medido em 2026-12-28 com um episódio de 28 falas:
+# 78, 167, 212 e 218 s, todos sem defeito em `envolvimento.conferir`
+GRATIS = (
+    "opencode/muse-ember-1.1-free", "opencode/hy4-flash-free", "opencode/big-pickle",
+    "opencode/iceman-free",
+)
+PRAZO_GRATIS = 300.0  # um roteiro sai em 1 a 4 min; passou disso, o próximo da fila tenta
+DESCANSO = 900.0  # segundos sem insistir num modelo que falhou (limite de uso, fora do ar)
+_descansando: dict[str, float] = {}
+
+
+def e_gratis(modelo: str) -> bool:
+    return modelo in GRATIS or (modelo.startswith("opencode/") and modelo.endswith("-free"))
+
+
+def _sem_conta() -> dict:
+    """
+    O OpenCode com uma pasta de dados só do ClipMind, onde ninguém fez login.
+
+    Os modelos grátis respondem sem conta, e assim uma chave vencida não derruba o redator e
+    nenhum modelo pago fica ao alcance. O login do criador não é lido nem mexido.
+    """
+    pasta = ai_provedores.arquivo_estado().parent / "opencode-gratis"
+    pasta.mkdir(parents=True, exist_ok=True)
+    return {"XDG_DATA_HOME": str(pasta)}
+
+
+def redatores(modelo: str = "") -> list[Provedor]:
+    """
+    Quem escreve os roteiros das séries, na ordem em que se tenta.
+
+    Com o OpenCode instalado são os modelos grátis dele, mesmo que o provedor ativo seja local:
+    escrever não ocupa a placa. Um serviço de nuvem escolhido pelo criador é respeitado, e sem
+    o OpenCode vale o provedor ativo.
+    """
+    atual = provedor()
+    if atual.id != "opencode" and not na_maquina(atual):
+        return [atual]
+    if not shutil.which("opencode"):
+        return [com_formato_garantido(atual)]
+    base = ai_provedores.listar()["opencode"]
+    if modelo:
+        return [dataclasses.replace(base, modelo=modelo)]
+    base = dataclasses.replace(base, timeout=min(base.timeout, PRAZO_GRATIS))
+    outros: list[str] = []
+    with contextlib.suppress(LlError):
+        outros = [m for m in list_models(base) if e_gratis(m)]
+    # modelo pago só entra se o criador o escolheu; entre os grátis vale a ordem medida
+    escolhido = [base.modelo] if base.modelo and not e_gratis(base.modelo) else []
+    fila = dict.fromkeys([*escolhido, *GRATIS, *outros])
+    agora = time.monotonic()
+    prontos = [m for m in fila if _descansando.get(m, 0.0) <= agora]
+    return [dataclasses.replace(base, modelo=m) for m in prontos or fila][:5]
+
+
+def descansar(p: Optional[Provedor]) -> None:
+    """Este modelo falhou agora: fica fora da fila por um tempo."""
+    if p is not None and p.modelo:
+        _descansando[p.modelo] = time.monotonic() + DESCANSO
+
+
+def descansando(p: Provedor) -> bool:
+    return _descansando.get(p.modelo, 0.0) > time.monotonic()
+
+
+def reserva_local() -> Optional[Provedor]:
+    """O modelo deste PC que assume quando o uso grátis acaba, ou None se não há nenhum."""
+    todos = ai_provedores.listar()
+    baixados = _baixados_no_lms()
+    if baixados:
+        prov = todos["lmstudio-cli"]
+        nome = prov.modelo if prov.modelo in baixados else baixados[0]
+        return com_formato_garantido(dataclasses.replace(prov, modelo=nome))
+    for pid in ("lmstudio", "ollama"):
+        prov = todos[pid]
+        try:
+            nome = prov.modelo or next(m for m in list_models(prov) if "embed" not in m.lower())
+            return dataclasses.replace(prov, modelo=escolher_modelo(nome, prov))
+        except (LlError, StopIteration):
+            continue
+    return None
+
+
+def _baixados_no_lms() -> list[str]:
+    """
+    Os modelos de texto do LM Studio, do menor ao maior.
+
+    Pelo JSON: a tabela do `lms ls` mostra nomes sem `/`, que a leitura do roster descarta.
+    """
+    lms = shutil.which("lms")
+    if not lms:
+        return []
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+        saida = subprocess.run(
+            [lms, "ls", "--llm", "--json"], capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60,
+        ).stdout
+        modelos = [m for m in json.loads(saida) if m.get("modelKey")]
+        return [m["modelKey"] for m in sorted(modelos, key=lambda m: m.get("sizeBytes") or 0)]
+    return []
+
+
 def _pelo_opencode(p: Provedor, prompt: str, modelo: str, prazo: float) -> str:
     """
     O OpenCode recebe o pedido como anexo: pela linha de comando ele estouraria o limite do
@@ -439,6 +569,8 @@ def _pelo_opencode(p: Provedor, prompt: str, modelo: str, prazo: float) -> str:
             "--pure", "--agent", "plan", "--dir", pasta, *(["-m", modelo] if modelo else []),
             "-f", str(pedido),
         ]
+        if e_gratis(modelo):
+            return _executar(argv, prazo, _sem_conta())
         return _executar(argv, prazo)
 
 

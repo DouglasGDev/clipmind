@@ -180,6 +180,28 @@ o botão **Colocar o rádio na imagem**.
 A voz fica na faixa dela. No editor, o volume do clipe de vídeo é o volume do som do
 lugar.
 
+## Roteiro que prende
+
+O episódio é escrito em duas etapas, a partir do que a série já contou (resumos, evolução dos
+personagens, fios soltos, as falas do último episódio e, se existir, o guia
+`series/<serie>/historia_secreta.md`, com a verdade por trás do mistério):
+
+1. **Redator**: escreve seguindo as regras de `engine/envolvimento.py` (abertura no susto, cada
+   cena piora o problema, mistério que demora, final cortado na fala de um personagem).
+2. **Editor**: relê, recebe a lista do que falhou nas regras e reescreve. A versão nova só fica se
+   não tiver mais defeitos que a anterior; sobrando defeito, há uma segunda rodada.
+
+Quem escreve são os modelos grátis do OpenCode, sem login: a conta do criador não é usada e nenhum
+modelo pago fica ao alcance. Se um falha ou chega ao limite, entra o próximo; se todos falham,
+assume o modelo do LM Studio ou do Ollama deste PC, menos quando há vídeo na placa. Os textos da
+série vão para o serviço do OpenCode; imagem, voz e vídeo continuam nesta máquina.
+
+Num episódio já escrito e ainda sem vídeo, o botão **Deixar mais envolvente** roda só o editor:
+
+```bash
+python -m engine.serie melhorar <serie> ep007   # o texto anterior fica em ep007.bak
+```
+
 ## Duração
 
 O vídeo dura o que as falas durarem: tempo é roteiro, não plano mudo. Para um
@@ -189,7 +211,7 @@ episódio maior, escolha o tempo na página dele e clique em **Escrever mais fal
 python -m engine.serie alongar <serie> ep001 --duracao 1:00
 ```
 
-O LLM local mantém as cenas, o que se vê em cada uma e o começo e o fim da história, e
+O redator mantém as cenas, o que se vê em cada uma e o começo e o fim da história, e
 desenvolve a conversa. O texto anterior fica em `ep001.bak`. O alvo é aproximado (conte
 com uns 15% para mais ou para menos). O formato vertical vai até 3 min.
 

@@ -17,6 +17,7 @@ padrão do YouTube, tudo na máquina do criador. Design em
 | `engine/visual_ia.py` | porta leve `--visual imagem`: um quadro SD1.5 na GPU e o push-in do FFmpeg |
 | `engine/qualidade_visual.py` | as duas réguas do clipe entregue (movimento e deriva de paleta) que dizem se a animação segurou |
 | `engine/serie.py`, `engine/serie_api.py` | séries: elenco, cenários, vozes, roteiro padrão, memória da história e a fila da página `/series` |
+| `engine/envolvimento.py` | regras que prendem quem assiste e a conferência delas; o redator e o editor de `serie.py` usam as duas |
 | `engine/video_ia.py`, `engine/comfy*.py`, `engine/traducao.py` | vídeo por IA (FLUX.2 klein + Wan 2.2; InfiniteTalk nas falas) num ComfyUI local, ao lado do repositório ou em `CLIPMIND_COMFYUI_DIR` |
 | `engine/instalar.py`, `engine/modelos.json` | instalação por perfil de máquina: ambientes, modelos conferidos por SHA-256 e diagnóstico |
 | `engine/decupagem.py` | que plano de câmera mostra cada fala (geral, médio, ombro, close, reação) e o lado de cada personagem |

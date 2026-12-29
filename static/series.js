@@ -179,7 +179,7 @@ function caixaDoProximo() {
             <label class="suave">Segundos de vídeo <input id="segundos" type="number" min="5" max="600" value="65"></label>
         </div>
         ${semElenco ? '<p class="suave">Cadastre ao menos um personagem na aba Elenco.</p>' : ""}
-        ${escrevendo ? `<p class="gancho">${icone("lapis")}Escrevendo o roteiro na sua máquina… ${esc(roteiro.progresso.at(-1) || "")}
+        ${escrevendo ? `<p class="gancho">${icone("lapis")}Escrevendo o roteiro… ${esc(roteiro.progresso.at(-1) || "")}
             <button type="button" class="botao pequeno" data-cancelar="${esc(roteiro.id)}">Cancelar</button></p>` : ""}
     </div>`;
 }
@@ -291,7 +291,7 @@ function campoDeTempo(ep, ocupado) {
     const escrevendo = escrita && ativo(escrita);
     const falta = ep.validacao.ok && ep.duracao && atual < ep.duracao * 0.9;
     const aviso = escrevendo
-        ? `${icone("lapis")}Escrevendo mais falas na sua máquina…`
+        ? `${icone("lapis")}Trabalhando no roteiro…`
         : falta
             ? `O roteiro tem fala para uns ${atual}s. Peça mais falas para chegar a ${emMinutos(ep.duracao)}: o que se vê em cada cena continua igual.`
             : "O vídeo dura o que as falas durarem. Para um vídeo maior, escolha o tempo e peça mais falas.";
@@ -320,6 +320,8 @@ function pintarEpisodio() {
     const produzindo = trabalho && ativo(trabalho);
     const nomes = Object.fromEntries(estado.serie.personagens.map((p) => [p.id, p]));
     const r = ep.resultado;
+    const escrita = trabalhoDe("roteiro", ep.id);
+    const reescrevendo = escrita && ativo(escrita);
     $("#aba").innerHTML = `
         <button type="button" class="botao pequeno fantasma voltar" data-aba="episodios">${icone("voltar")}Todos os episódios</button>
         <div class="ep-topo ${deitada() ? "deitado" : ""}">
@@ -342,6 +344,7 @@ function pintarEpisodio() {
                     <button type="button" class="botao principal grande" data-produzir ${produzindo || !ep.validacao.ok ? "disabled" : ""}>
                         ${r?.video ? `${icone("refazer")}Produzir de novo` : `${icone("claquete")}Produzir vídeo`}</button>
                     ${r?.video ? `<a class="botao grande" href="${esc(r.video)}" download="${esc(estado.sid)}-${esc(ep.id)}.mp4">${icone("baixar")}Baixar MP4</a>` : ""}
+                    ${ep.validacao.ok && !r?.video ? `<button type="button" class="botao grande" data-melhorar ${produzindo || reescrevendo ? "disabled" : ""}>${icone("centelha")}Deixar mais envolvente</button>` : ""}
                     <button type="button" class="botao grande fantasma" data-editar-roteiro>${icone("lapis")}Editar roteiro</button>
                     <button type="button" class="botao pequeno perigo" data-remover-ep>Remover</button>
                 </div>
@@ -889,6 +892,12 @@ async function aoClicar(evento) {
     } else if (alvo.hasAttribute("data-salvar")) {
         await salvarEpisodio();
         avisar("Roteiro salvo.");
+    } else if (alvo.hasAttribute("data-melhorar")) {
+        const ep = await salvarEpisodio();
+        if (!ep.validacao.ok) return;
+        await api(`${base()}/episodios/${ep.id}/melhorar`, { method: "POST" });
+        await acompanhar();
+        pintar();
     } else if (alvo.hasAttribute("data-alongar")) {
         const ep = await salvarEpisodio();
         if (!ep.validacao.ok) return;

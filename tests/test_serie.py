@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import subprocess
 import time
 import wave
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from engine import ai_provedores
 from engine import comfy
 from engine import serie as sr
 from engine import decupagem
@@ -321,8 +323,7 @@ def test_alongar_escreve_mais_falas_sem_mexer_no_que_se_ve(monkeypatch):
         return _resposta_de_falas(8, len(antes["cenas"]))
 
     monkeypatch.setattr(sr.llm, "chat_json", chat_json)
-    monkeypatch.setattr(sr.llm, "com_formato_garantido", lambda *a, **k: None)
-    monkeypatch.setattr(sr.llm, "sem_ocupar_a_placa", lambda _p: contextlib.nullcontext())
+    _sem_placa(monkeypatch)
     monkeypatch.setattr(sr.comfy, "no_ar", lambda *a, **k: False)
 
     assert sr.alongar_com_llm(serie, "1", 40) == arquivo
@@ -347,8 +348,7 @@ def test_alongar_recusa_quando_o_llm_nao_escreve_mais(monkeypatch):
     arquivo.parent.mkdir(parents=True, exist_ok=True)
     arquivo.write_text(EPISODIO, encoding="utf-8")
     monkeypatch.setattr(sr.llm, "chat_json", lambda **_k: {"cenas": []})
-    monkeypatch.setattr(sr.llm, "com_formato_garantido", lambda *a, **k: None)
-    monkeypatch.setattr(sr.llm, "sem_ocupar_a_placa", lambda _p: contextlib.nullcontext())
+    _sem_placa(monkeypatch)
     monkeypatch.setattr(sr.comfy, "no_ar", lambda *a, **k: False)
 
     with pytest.raises(sr.SerieError, match="não escreveu"):
@@ -474,9 +474,135 @@ def test_roteiro_do_llm_respeita_a_biblia_e_sai_no_formato_padrao(monkeypatch):
     assert "cliente apressada" in pedidos[0] and "Dona Coruja" in pedidos[0]
 
 
+NUVEM = ai_provedores.Provedor(id="opencode", nome="nuvem", tipo="cli", modelo="opencode/um-free")
+OUTRO = dataclasses.replace(NUVEM, modelo="opencode/dois-free")
+LOCAL = ai_provedores.Provedor(id="lmstudio", nome="local", modelo="gemma")
+
+
+def _roteiro(primeira: str, ultima: str, quantas: int = 3) -> dict:
+    return {"titulo": "Sumiu o Pente", "resumo": "r", "gancho": "quem levou?", "cenas": [
+        {"cenario": "barbearia", "visual": "v", "acao": "the barber looks for a comb", "movimento": "",
+         "em_cena": ["texugo"], "falas": [
+             {"quem": "texugo", "texto": primeira if c == 0 else f"Procura ali, no canto {c}!"},
+             {"quem": "dona-coruja", "texto": f"Já olhei o canto {c}."},
+             {"quem": "texugo", "texto": ultima if c == quantas - 1 else f"E o canto {c + 10}?"}]}
+        for c in range(quantas)]}
+
+
+def test_o_editor_melhora_o_rascunho_e_recebe_os_defeitos(monkeypatch):
+    serie, pedidos, avisos = _serie(), [], []
+
+    def chat_json(**kwargs):
+        pedidos.append((kwargs["nome_schema"], kwargs["user"]))
+        return (_roteiro("Bom dia, dona.", "Então tá.") if kwargs["nome_schema"] == "episodio"
+                else _roteiro("Levaram o meu pente!", "Foi a senhora?!"))
+
+    monkeypatch.setattr(sr.llm, "chat_json", chat_json)
+    _sem_placa(monkeypatch)
+    lido = sr.ler_episodio(sr.escrever_com_llm(
+        serie, "", 20, avisar=avisos.append).read_text(encoding="utf-8"), serie)
+
+    assert lido["cenas"][0]["falas"][0]["texto"] == "Levaram o meu pente!"
+    assert [nome for nome, _ in pedidos] == ["episodio", "revisao"], "sem defeito não há 2ª rodada"
+    assert "cumprimento" in pedidos[1][1] and "Bom dia, dona." in pedidos[1][1]
+
+
+def test_nome_com_letra_trocada_e_resposta_ruim_nao_perdem_o_roteiro(monkeypatch):
+    serie, pedidos = _serie(), []
+    torto = _roteiro("Levaram o meu pente!", "Foi a senhora?!")
+    torto["cenas"][0]["cenario"] = "lua"
+    for cena in torto["cenas"]:
+        cena["falas"][0]["quem"] = "TEXURGO"
+    respostas = [{"cenas": []}, torto, torto]
+
+    def chat_json(**kwargs):
+        pedidos.append(kwargs["user"])
+        return respostas[len(pedidos) - 1]
+
+    monkeypatch.setattr(sr.llm, "chat_json", chat_json)
+    _sem_placa(monkeypatch)
+    lido = sr.ler_episodio(sr.escrever_com_llm(serie, "", 20).read_text(encoding="utf-8"), serie)
+    assert lido["cenas"][0]["falas"][0]["quem"] == "texugo" and lido["cenas"][0]["cenario"] == ""
+    assert "não serviu" in pedidos[1]
+
+
+def test_o_editor_nao_troca_por_uma_versao_pior(monkeypatch):
+    serie = _serie()
+    monkeypatch.setattr(sr.llm, "chat_json", lambda **k: (
+        _roteiro("Levaram o meu pente!", "Foi a senhora?!") if k["nome_schema"] == "episodio"
+        else _roteiro("Bom dia, dona.", "Então tá.")))
+    _sem_placa(monkeypatch)
+    assert "Levaram o meu pente!" in sr.escrever_com_llm(serie, "", 20).read_text(encoding="utf-8")
+
+
+def test_acabou_o_gratis_entra_o_modelo_deste_pc(monkeypatch):
+    serie, usados, avisos = _serie(), [], []
+
+    def chat_json(**kwargs):
+        usados.append(kwargs["p"].modelo)
+        if kwargs["p"] is not LOCAL:
+            raise sr.llm.LlError("limite de uso")
+        return _roteiro("Levaram o meu pente!", "Foi a senhora?!")
+
+    monkeypatch.setattr(sr.llm, "chat_json", chat_json)
+    _sem_placa(monkeypatch)
+    monkeypatch.setattr(sr.llm, "redatores", lambda _m="": [NUVEM, OUTRO])
+    monkeypatch.setattr(sr.llm, "_descansando", {})
+    monkeypatch.setattr(sr.llm, "reserva_local", lambda: LOCAL)
+    monkeypatch.setattr(sr.comfy, "no_ar", lambda *a, **k: False)
+    sr.escrever_com_llm(serie, "", 20, avisar=avisos.append)
+    assert usados == ["opencode/um-free", "opencode/dois-free", "gemma", "gemma"], (
+        "o editor não insiste nos que acabaram de falhar")
+    assert any("modelo deste PC (gemma)" in a for a in avisos)
+
+    # sem modelo no PC não sobra outro caminho: insiste nos grátis
+    usados.clear()
+    monkeypatch.setattr(sr.llm, "reserva_local", lambda: None)
+    with pytest.raises(sr.llm.LlError, match="Nenhum modelo"):
+        sr.escrever_com_llm(serie, "", 20)
+    assert usados == ["opencode/um-free", "opencode/dois-free"]
+    monkeypatch.setattr(sr.llm, "reserva_local", lambda: LOCAL)
+
+    # com um vídeo na placa o local não entra: os dois juntos derrubam o vídeo
+    usados.clear()
+    monkeypatch.setattr(sr, "placa_ocupada", lambda: True)
+    with pytest.raises(sr.llm.LlError, match="fazendo um vídeo"):
+        sr.escrever_com_llm(serie, "", 20)
+    assert "gemma" not in usados
+
+
+def test_melhorar_um_episodio_do_meio_conhece_o_que_vem_depois(monkeypatch):
+    serie, pedidos = _serie(), []
+    textos = []
+    for n, nome in enumerate(("Primeiro", "Segundo", "Terceiro"), 1):
+        ep_ = _roteiro("Bom dia, dona.", "Então tá.")
+        ep_.update(titulo=nome, resumo=f"resumo {n}", ganchos=["g"], cenas=[
+            {**c, "falas": [dict(f, texto=f"{f['texto']} {nome}") for f in c["falas"]]} for c in ep_["cenas"]])
+        arquivo = serie.proximo_episodio()
+        arquivo.parent.mkdir(parents=True, exist_ok=True)
+        arquivo.write_text(sr.escrever_episodio(ep_, serie), encoding="utf-8")
+        textos.append(arquivo.read_text(encoding="utf-8"))
+    (serie.pasta / sr.GUIA_SECRETO).write_text("a coruja esconde a chave", encoding="utf-8")
+
+    def chat_json(**kwargs):
+        pedidos.append(kwargs["user"])
+        return _roteiro("Levaram o meu pente!", "Foi a senhora?!")
+
+    monkeypatch.setattr(sr.llm, "chat_json", chat_json)
+    _sem_placa(monkeypatch)
+    arquivo = sr.melhorar_com_llm(serie, "2")
+    passado, depois = pedidos[0].split("O que vem DEPOIS")
+    assert "resumo 1" in passado and "resumo 3" not in passado and "resumo 3" in depois
+    assert "a coruja esconde a chave" in passado
+    assert "Levaram o meu pente!" in arquivo.read_text(encoding="utf-8")
+    assert arquivo.with_suffix(".bak").read_text(encoding="utf-8") == textos[1]
+
+
 def _roteirista(monkeypatch, pedidos: list[str], **extra):
     """Um LLM fingido que devolve um episódio curto e anota o que leu."""
     def chat_json(**kwargs):
+        if kwargs["nome_schema"] == "revisao":
+            return {}  # o editor não devolveu nada: fica o que o redator escreveu
         pedidos.append(kwargs["user"])
         cena = {"cenario": "", "visual": "v", "movimento": "m", "em_cena": [],
                 "falas": [{"quem": "texugo", "texto": "oi"}]}
@@ -488,8 +614,9 @@ def _roteirista(monkeypatch, pedidos: list[str], **extra):
 
 
 def _sem_placa(monkeypatch):
-    """Nenhum LM Studio de verdade no teste."""
-    monkeypatch.setattr(sr.llm, "com_formato_garantido", lambda p=None: None)
+    """Nenhum modelo de verdade no teste."""
+    monkeypatch.setattr(sr.llm, "redatores", lambda _modelo="": [NUVEM])
+    monkeypatch.setattr(sr.llm, "reserva_local", lambda: None)
     monkeypatch.setattr(sr.llm, "sem_ocupar_a_placa", lambda p=None: contextlib.nullcontext())
 
 
@@ -636,6 +763,26 @@ def test_api_guarda_ideias_e_devolve_a_que_o_episodio_removido_usou(cliente, mon
     depois = cliente.delete(f"{base}/episodios/ep001").json()
     assert depois["serie"]["historia"]["ideias"][0]["usada_em"] is None
     assert cliente.delete(f"{base}/ideias/{ideia['id']}").json()["serie"]["historia"]["ideias"] == []
+
+
+def test_api_melhora_o_roteiro_e_poupa_o_que_ja_tem_video(cliente, monkeypatch):
+    serie = _serie()
+    arquivo = serie.proximo_episodio()
+    arquivo.parent.mkdir(parents=True, exist_ok=True)
+    arquivo.write_text(EPISODIO, encoding="utf-8")
+    monkeypatch.setattr(
+        sr.llm, "chat_json", lambda **_k: _roteiro("Levaram o meu pente!", "Foi a senhora?!"))
+    _sem_placa(monkeypatch)
+    rota = f"/api/series/{serie.dados['id']}/episodios/{arquivo.stem}"
+
+    fim = _esperar(cliente, cliente.post(f"{rota}/melhorar").json()["trabalho"]["id"])
+    assert fim["status"] == "pronto", fim["erro"]
+    assert "Levaram o meu pente!" in arquivo.read_text(encoding="utf-8")
+
+    pronto = {**serie_api._episodio(serie, arquivo.stem), "resultado": {"video": "/v.mp4"}}
+    monkeypatch.setattr(serie_api, "_episodio", lambda *_a: pronto)
+    recusa = cliente.post(f"{rota}/melhorar")
+    assert recusa.status_code == 400 and "vídeo pronto" in recusa.json()["detail"]
 
 
 def test_api_mostra_o_storyboard_a_capa_e_a_tela_inicial(cliente, isolada):

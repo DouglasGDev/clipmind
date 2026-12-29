@@ -39,6 +39,7 @@ Uso: `python -m engine.serie --help`.
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import json
 import math
@@ -50,12 +51,14 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from engine import ai_provedores
 from engine import comfy
+from engine import decupagem
 from engine import editor_project as ep
 from engine import capa
+from engine import envolvimento
 from engine import llm
 from engine import pipeline as pl
 from engine import qualidade_visual as qv
@@ -970,6 +973,13 @@ def modelo_de_episodio(serie: Serie, titulo: str = "") -> str:
 
 # -------------------------------------------------------------------- LLM
 
+GUIA_SECRETO = "historia_secreta.md"  # opcional, na pasta da série: a verdade por trás do mistério
+GUIA_MAX = 6000
+EPISODIOS_NA_MEMORIA = 30
+FALAS_DE_EXEMPLO = 40
+_FALAS_DO_TEXTO = re.compile(r"(?m)^([A-ZÀ-Ý][A-ZÀ-Ý0-9-]*): (.+)$")
+
+
 def _esquema(serie: Serie, por_cena: int = 4) -> dict:
     ids = list(serie.dados["personagens"])
     texto = {"type": "string"}
@@ -1004,15 +1014,36 @@ def _esquema(serie: Serie, por_cena: int = 4) -> dict:
     })
 
 
-def _biblia(serie: Serie, sem: str = "") -> str:
-    """Tudo que o roteirista precisa lembrar para a história seguir de onde parou."""
+def _biblia(serie: Serie, sem: str = "", enxuta: bool = False) -> str:
+    """
+    Tudo que o roteirista precisa lembrar para a história seguir de onde parou.
+
+    `enxuta` é a do modelo deste PC, que tem pouco contexto.
+    """
+    guia_max, quantos, exemplo = (1800, 8, 14) if enxuta else (
+        GUIA_MAX, EPISODIOS_NA_MEMORIA, FALAS_DE_EXEMPLO)
     d = serie.dados
     lembrancas = memoria(serie, sem)
+    depois = [e for e in lembrancas["episodios"] if sem and e["id"] > sem]
+    if depois:  # reescrevendo um do meio: o que vem adiante não é passado
+        passado = [e for e in lembrancas["episodios"] if e["id"] < sem]
+        lembrancas = {
+            "episodios": passado,
+            "personagens": {q: [m for m in itens if m["episodio"] < sem]
+                            for q, itens in lembrancas["personagens"].items()},
+            "ganchos_abertos": [g for e in passado[-3:] for g in e["ganchos"]],
+        }
     partes = [f"Série: {d['nome']}."]
     if d.get("premissa"):
         partes.append(f"Premissa: {d['premissa']}")
     if serie.historia["arco"]:
         partes.append(f"Para onde a história vai: {serie.historia['arco']}")
+    segredo = serie.pasta / GUIA_SECRETO
+    if segredo.is_file():
+        partes.append(
+            "Guia secreto do mistério (só para você manter a coerência; nunca entregue nas falas):\n"
+            + segredo.read_text(encoding="utf-8").strip()[:guia_max]
+        )
     narrador = serie.sotaque_de(NARRADOR)
     if narrador != "neutro":
         partes.append(
@@ -1041,11 +1072,22 @@ def _biblia(serie: Serie, sem: str = "") -> str:
     if lembrancas["episodios"]:
         partes.append("O que já aconteceu (continue daqui, sem repetir):")
         partes += [
-            f"- {e['id']}: {e['titulo']}. {e['resumo']}" for e in lembrancas["episodios"][-12:]
+            f"- {e['id']}: {e['titulo']}. {e['resumo']}" for e in lembrancas["episodios"][-quantos:]
         ]
     if lembrancas["ganchos_abertos"]:
         partes.append("Fios soltos (retome pelo menos um):")
         partes += [f"- {g}" for g in lembrancas["ganchos_abertos"]]
+    if lembrancas["episodios"]:
+        ultimo = serie.caminho_episodio(lembrancas["episodios"][-1]["id"])
+        falas = _FALAS_DO_TEXTO.findall(ultimo.read_text(encoding="utf-8").split("## Cena", 1)[-1])
+        if falas:
+            partes.append(
+                f"Como {ultimo.stem} soa (siga o tom e continue daqui, sem copiar as falas):"
+            )
+            partes += [f"{quem}: {texto}" for quem, texto in falas[-exemplo:]]
+    if depois:
+        partes.append("O que vem DEPOIS deste episódio (não contradiga e não adiante):")
+        partes += [f"- {e['id']}: {e['titulo']}. {e['resumo']}" for e in depois[:3]]
     return "\n".join(partes)
 
 
@@ -1060,20 +1102,7 @@ _FALA_DE_GENTE = """- O português é o do BRASIL FALADO no dia a dia, nunca o d
   com duas palavras, outras com dez. Ninguém explica o que já se está vendo, e nem toda fala
   é piada ou frase de efeito."""
 
-# é vídeo curto de rolar o dedo: quem não é fisgado nos primeiros segundos passa adiante
-_PRENDE = """- PRENDA QUEM ASSISTE (vídeo curto: em 2 segundos a pessoa decide se fica):
-  a PRIMEIRA fala já é o problema, uma acusação, um segredo ou uma pergunta que exige resposta;
-  nunca "bom dia", "oi" nem apresentação, e o narrador não abre o episódio.
-  Plante no começo uma pergunta que só se responde no final. Cada cena piora a situação ou
-  revela algo novo e termina deixando vontade de ver a próxima (uma ameaça, um flagra, uma
-  chegada, uma meia frase). Há uma reviravolta antes do final. O final responde a pergunta do
-  começo, fecha com a melhor piada e abre o gancho do próximo episódio.
-- Use os lugares da série: mude de cenário quando a história pedir, sem ficar tudo num só.
-- As falas têm de fazer sentido juntas: não cite parente, objeto ou fato que ninguém apresentou.
-"""
-
-_SISTEMA = """Você é roteirista-chefe de uma série animada, em português do Brasil.
-Responda somente com um JSON neste formato, sem mais nada:
+_FORMATO_E_REGRAS = """Responda somente com um JSON neste formato, sem mais nada:
 {"titulo": "...", "resumo": "...", "gancho": "...",
 "evolucao": [{"quem": "id", "texto": "..."}], "cenas": [{"cenario": "id ou vazio",
 "visual": "...", "acao": "...", "fazendo": [{"quem": "id", "o_que": "..."}],
@@ -1090,7 +1119,7 @@ Regras:
   do criador no rumo da série, sem atropelar nem repetir.
 - Aprofunde os personagens: cada um quer algo, reage do seu jeito e muda um pouco.
 - `falas`: frases curtas (até 18 palavras). Use `narrador` para narração.
-""" + _PRENDE + _FALA_DE_GENTE + """
+""" + envolvimento.REGRAS + _FALA_DE_GENTE + """
 - `visual`: em INGLÊS, de 10 a 30 palavras: o que aparece no quadro e o que cada personagem
   está fazendo. Cite os personagens pelo id. Sem texto escrito na imagem.
 - `acao`: em INGLÊS, uma frase com o trabalho ou a ação física que se VÊ na cena, com as mãos
@@ -1120,6 +1149,19 @@ Regras:
 - `evolucao`: o que se descobriu ou mudou em cada personagem neste episódio (até 3 itens).
 - Não invente personagens novos com fala."""
 
+_SISTEMA = (
+    "Você é roteirista-chefe de uma série animada, em português do Brasil.\n" + _FORMATO_E_REGRAS
+)
+
+_SISTEMA_MELHORAR = """Você é o editor-chefe de uma série animada, em português do Brasil. Recebe a
+bíblia da série e um roteiro, e devolve o MESMO episódio mais envolvente, inteiro.
+Antes de escrever, dê por dentro uma nota de 0 a 10 para a abertura, a subida de cena em cena, a
+virada, o humor, o carinho e o final. Reescreva com força o que tirou menos de 9. Fala que já
+prende ou já faz rir volta IGUAL, palavra por palavra: não troque por trocar. A história, os
+personagens e o número de cenas continuam.
+Não mostre as notas.
+""" + _FORMATO_E_REGRAS
+
 
 def tamanho_do_roteiro(segundos: float, passos: int) -> tuple[int, int]:
     """Quantas cenas e quantas falas enchem o tempo pedido: tempo é conversa, não silêncio."""
@@ -1128,15 +1170,184 @@ def tamanho_do_roteiro(segundos: float, passos: int) -> tuple[int, int]:
     return min(12, max(cenas, round(falas / 5))), falas
 
 
+# a API troca por quem sabe da fila: escrever no PC durante um vídeo derruba os dois
+placa_ocupada: Callable[[], bool] = lambda: False
+
+
+def _perguntar(
+    serie: Serie, system: str, user: str, esquema: dict, nome: str, modelo: str,
+    avisar: Callable[[str], None], sem: str = "",
+) -> Any:
+    """
+    Pede ao redator; se um modelo falha, passa ao próximo da fila de `llm.redatores`.
+
+    Acabou o uso grátis de todos: assume o modelo deste PC, se a placa estiver livre.
+    """
+    ultimo: Optional[llm.LlError] = None
+    fila = llm.redatores(modelo)
+    na_nuvem = not llm.na_maquina(fila[0])
+    for provedor in _com_reserva(fila, avisar) if na_nuvem else fila:
+        if llm.na_maquina(provedor) and comfy.no_ar():
+            comfy.liberar()  # o LLM precisa da placa mais que o gerador parado
+        pedido = user
+        if na_nuvem and provedor not in fila:
+            pedido = user.replace(_biblia(serie, sem), _biblia(serie, sem, enxuta=True))
+        try:
+            with llm.sem_ocupar_a_placa(provedor):
+                return llm.chat_json(
+                    system=system, user=pedido, temperatura=0.8, schema=esquema, nome_schema=nome,
+                    p=provedor,
+                )
+        except llm.LlError as e:
+            ultimo = e
+            if na_nuvem and provedor in fila:
+                llm.descansar(provedor)
+                avisar(f"{provedor.modelo.rsplit('/', 1)[-1]} não respondeu: {str(e)[:120]}")
+    espera = " A placa está fazendo um vídeo, então o modelo deste PC não entrou." if (
+        na_nuvem and placa_ocupada()) else ""
+    raise llm.LlError(
+        f"Nenhum modelo do redator respondeu; tente de novo mais tarde.{espera} Último erro: {ultimo}"
+    )
+
+
+def _com_reserva(fila: list, avisar: Callable[[str], None]) -> Iterator[Any]:
+    """
+    A fila da nuvem e, só depois que ela inteira falhou, o modelo deste PC.
+
+    Se todos falharam há pouco, o PC vai direto: insistir custaria minutos em cada etapa.
+    """
+    cansados = all(llm.descansando(p) for p in fila) and not placa_ocupada()
+    if not cansados:
+        yield from fila
+    if placa_ocupada():
+        return
+    local = llm.reserva_local()
+    if local is not None:
+        avisar(f"nenhum grátis respondeu; escrevendo com o modelo deste PC ({local.modelo})")
+        yield local
+    if cansados:
+        yield from fila
+
+
+def _quem_e(serie: Serie, nome: Any) -> str:
+    """O personagem que o modelo quis dizer, mesmo com uma letra trocada ("texurgo"); ou vazio."""
+    certo = serie.falante(str(nome or ""))
+    if certo:
+        return certo
+    perto = difflib.get_close_matches(
+        chave(str(nome or "")), [NARRADOR, *serie.dados["personagens"]], n=1, cutoff=0.8)
+    return perto[0] if perto else ""
+
+
+def _arrumar(bruto: Any, serie: Serie) -> dict:
+    """A resposta do modelo no formato do episódio; recusa o que a produção não aceitaria."""
+    if not isinstance(bruto, dict) or not bruto.get("cenas"):
+        raise SerieError("O LLM não devolveu cenas; tente de novo ou escreva em branco.")
+    linha = lambda valor: " ".join(str(valor or "").split())  # noqa: E731
+    cenas = []
+    for crua in bruto["cenas"]:
+        if not isinstance(crua, dict):
+            continue
+        cena = {campo: linha(crua.get(campo))
+                for campo in ("cenario", "visual", "movimento", "acao", "som", "ambiente", "radio")}
+        if chave(cena["cenario"]) not in serie.dados["cenarios"]:
+            cena["cenario"] = ""  # lugar inventado: a cena sai pelo que o `visual` descreve
+        presentes = [_quem_e(serie, i) for i in crua.get("em_cena") or []]
+        cena["em_cena"] = [i for i in dict.fromkeys(presentes) if i and i != NARRADOR][:3]
+        cena["objetos"] = [i for i in crua.get("objetos") or [] if i in serie.dados["objetos"]][:2]
+        cena["poses"] = {
+            _quem_e(serie, f.get("quem")): linha(f["o_que"])
+            for f in crua.get("fazendo") or []
+            if isinstance(f, dict) and f.get("o_que")
+            and _quem_e(serie, f.get("quem")) not in ("", NARRADOR)
+        }
+        cena["falas"] = [
+            {"quem": _quem_e(serie, f.get("quem")) or linha(f.get("quem")),
+             "texto": linha(f.get("texto"))}
+            for f in crua.get("falas") or [] if isinstance(f, dict) and linha(f.get("texto"))
+        ]
+        cenas.append(cena)
+    gancho = linha(bruto.get("gancho"))
+    episodio = {
+        "titulo": linha(bruto.get("titulo")), "resumo": linha(bruto.get("resumo")),
+        "ganchos": [gancho] if gancho else [], "ideias": [], "duracao": 0, "cenas": cenas,
+        "evolucao": [
+            {"quem": e["quem"], "texto": linha(e["texto"])}
+            for e in bruto.get("evolucao") or []
+            if isinstance(e, dict) and e.get("quem") in serie.dados["personagens"] and e.get("texto")
+        ],
+    }
+    ler_episodio(escrever_episodio(episodio, serie), serie)
+    return episodio
+
+
+def _defeitos(episodio: dict, serie: Serie, sem: str = "", falas: int = 0) -> list[str]:
+    """O que `envolvimento.conferir` acha neste roteiro, comparado com os outros da série."""
+    anteriores = []
+    for arquivo in serie.episodios():
+        if arquivo.stem != sem:
+            try:
+                anteriores.append(ler_episodio(arquivo.read_text(encoding="utf-8"), serie))
+            except SerieError:
+                continue  # rascunho com erro não serve de comparação
+    aves = {i for i, p in serie.dados["personagens"].items() if decupagem.e_ave(p["descricao"])}
+    return envolvimento.conferir(episodio, NARRADOR, aves, anteriores, falas)
+
+
+def _melhorar(
+    episodio: dict, serie: Serie, biblia: str, esquema: dict, modelo: str,
+    avisar: Callable[[str], None], *, sem: str = "", falas: int = 0, rodadas: int = 2,
+) -> tuple[dict, bool]:
+    """
+    O editor relê o roteiro e reescreve; a versão nova só fica se não tiver mais defeitos.
+
+    A primeira rodada acontece sempre, porque humor e tensão não se medem por regra; a segunda,
+    só se ainda sobrar defeito. Devolve o melhor roteiro e se ele mudou.
+    """
+    defeitos, mudou = _defeitos(episodio, serie, sem, falas), False
+    for rodada in range(rodadas):
+        if rodada and not defeitos:
+            break
+        avisar(
+            f"o editor está melhorando o roteiro ({len(defeitos)} ponto(s) para corrigir)"
+            if defeitos else "o editor está deixando o roteiro mais envolvente"
+        )
+        atuais = sum(len(c["falas"]) for c in episodio["cenas"])
+        pedido = [
+            biblia, "", "O roteiro a melhorar:", "", escrever_episodio(episodio, serie), "",
+            f"Devolva {len(episodio['cenas'])} cenas e perto de {max(atuais, falas)} falas.",
+        ]
+        if defeitos:
+            pedido += ["Corrija sem falta:", *(f"- {d}" for d in defeitos)]
+        try:
+            novo = _arrumar(
+                _perguntar(serie, _SISTEMA_MELHORAR, "\n".join(pedido), esquema, "revisao", modelo,
+                           avisar, sem),
+                serie,
+            )
+        except (SerieError, llm.LlError) as e:
+            avisar(f"fiquei com a versão anterior: {str(e)[:160]}")
+            break
+        sobraram = _defeitos(novo, serie, sem, falas)
+        encolheu = sum(len(c["falas"]) for c in novo["cenas"]) < atuais * 0.7
+        if encolheu or len(sobraram) > len(defeitos):
+            continue
+        novo.update(ideias=episodio["ideias"], duracao=episodio["duracao"])
+        episodio, defeitos, mudou = novo, sobraram, True
+    if defeitos:
+        avisar("vale conferir: " + " ".join(defeitos))
+    return episodio, mudou
+
+
 def escrever_com_llm(
     serie: Serie, ideia: str = "", segundos: float = 45.0, modelo: str = "",
-    ideias: Optional[list[str]] = None,
+    ideias: Optional[list[str]] = None, avisar: Callable[[str], None] = lambda _t: None,
 ) -> Path:
     """
-    Pede o próximo episódio ao LLM local, com a memória da série, e salva como `epNNN.md`.
+    Escreve o próximo episódio a partir do que a série já contou e salva como `epNNN.md`.
 
-    `ideia` entra na caixa e neste episódio. `ideias` são os ids escolhidos da caixa; sem
-    eles entram as pendentes mais antigas.
+    São duas etapas: o redator escreve e o editor melhora. `ideia` entra na caixa e neste
+    episódio. `ideias` são os ids escolhidos da caixa; sem eles entram as pendentes mais antigas.
     """
     if not serie.dados["personagens"]:
         raise SerieError("Cadastre ao menos um personagem antes de pedir roteiro.")
@@ -1148,7 +1359,8 @@ def escrever_com_llm(
         escolhidas = [i for i in pendentes if i["id"] in ideias]
     if nova and nova["id"] not in [i["id"] for i in escolhidas]:
         escolhidas.append(nova)
-    pedido = [_biblia(serie), ""]
+    biblia = _biblia(serie)
+    pedido = [biblia, ""]
     if escolhidas:
         pedido.append("Ideias do criador para ESTE episódio:")
         pedido += [f"- {i['texto']}" for i in escolhidas]
@@ -1162,58 +1374,56 @@ def escrever_com_llm(
         f"{por_cena + 1} falas, {falas} falas no total. Some perto de {palavras} palavras de "
         f"fala ({segundos:.0f} segundos de vídeo)."
     )
-    provedor = llm.com_formato_garantido()
-    if llm.na_maquina(provedor) and comfy.no_ar():
-        comfy.liberar()  # o LLM precisa da placa mais que o gerador parado
-    with llm.sem_ocupar_a_placa(provedor):
-        for _tentativa in range(2):
-            bruto = llm.chat_json(
-                system=_SISTEMA,
-                user="\n".join(pedido),
-                modelo=modelo,
-                temperatura=0.8,
-                schema=_esquema(serie, max(4, por_cena + 2)),
-                nome_schema="episodio",
-                p=provedor,
-            )
-            cenas = bruto.get("cenas") if isinstance(bruto, dict) else None
-            if cenas and len(cenas) >= min(3, quantas):
-                break
-            # a CLI não recebe o schema: sem este retorno o episódio sai com uma cena só
-            pedido.append(
-                f"A resposta anterior veio com {len(cenas or [])} cena(s). "
-                f"Refaça o episódio inteiro, com {quantas} cenas."
-            )
-    if not isinstance(bruto, dict) or not bruto.get("cenas"):
-        raise SerieError("O LLM não devolveu cenas; tente de novo ou escreva em branco.")
-    for cena in bruto["cenas"]:
-        cena["em_cena"] = [i for i in cena.get("em_cena") or [] if serie.falante(i)][:3]
-        cena["objetos"] = [i for i in cena.get("objetos") or [] if i in serie.dados["objetos"]][:2]
-        cena["visual"] = " ".join(str(cena.get("visual") or "").split())
-        cena["movimento"] = " ".join(str(cena.get("movimento") or "").split())
-        cena["acao"] = " ".join(str(cena.get("acao") or "").split())
-        for campo in ("som", "ambiente", "radio"):
-            cena[campo] = " ".join(str(cena.get(campo) or "").split())
-        cena["poses"] = {
-            serie.falante(f["quem"]): " ".join(str(f["o_que"]).split())
-            for f in cena.pop("fazendo", None) or []
-            if isinstance(f, dict) and f.get("o_que")
-            and serie.falante(str(f.get("quem") or "")) not in ("", NARRADOR)
-        }
-    gancho = " ".join(str(bruto.get("gancho") or "").split())
-    bruto["ganchos"] = [gancho] if gancho else []
-    bruto["ideias"] = [i["texto"] for i in escolhidas]
-    bruto["evolucao"] = [
-        {"quem": e["quem"], "texto": " ".join(str(e["texto"]).split())}
-        for e in bruto.get("evolucao") or []
-        if isinstance(e, dict) and e.get("quem") in serie.dados["personagens"] and e.get("texto")
-    ]
-    texto = escrever_episodio(bruto, serie)
-    ler_episodio(texto, serie)  # recusa antes de salvar o que a produção não aceitaria
+    esquema = _esquema(serie, max(4, por_cena + 2))
+    avisar("o redator está escrevendo o episódio")
+    episodio: Optional[dict] = None
+    recusa: Optional[SerieError] = None
+    for _tentativa in range(2):
+        bruto = _perguntar(serie, _SISTEMA, "\n".join(pedido), esquema, "episodio", modelo, avisar)
+        try:
+            episodio = _arrumar(bruto, serie)
+        except SerieError as e:
+            recusa = e
+            pedido.append(f"A resposta anterior não serviu ({e}). Refaça o episódio inteiro.")
+            continue
+        if len(episodio["cenas"]) >= min(3, quantas):
+            break
+        # a CLI não recebe o schema: sem este retorno o episódio sai com uma cena só
+        pedido.append(
+            f"A resposta anterior veio com {len(episodio['cenas'])} cena(s). "
+            f"Refaça o episódio inteiro, com {quantas} cenas."
+        )
+    if episodio is None:
+        raise recusa or SerieError("O redator não devolveu um episódio; tente de novo.")
+    episodio["ideias"] = [i["texto"] for i in escolhidas]
+    episodio, _mudou = _melhorar(episodio, serie, biblia, esquema, modelo, avisar, falas=falas)
     destino = serie.proximo_episodio()
-    destino.write_text(texto, encoding="utf-8")
+    destino.write_text(escrever_episodio(episodio, serie), encoding="utf-8")
     serie.marcar_ideias([i["id"] for i in escolhidas], destino.stem)
     return destino
+
+
+def melhorar_com_llm(
+    serie: Serie, ref: str, modelo: str = "", avisar: Callable[[str], None] = lambda _t: None,
+) -> Path:
+    """
+    Deixa um episódio já escrito mais envolvente, sem contradizer os vizinhos.
+
+    O texto anterior fica em `epNNN.bak`, ao lado.
+    """
+    arquivo = serie.caminho_episodio(ref)
+    original = arquivo.read_text(encoding="utf-8")
+    episodio = ler_episodio(original, serie)
+    por_cena = max(len(c["falas"]) for c in episodio["cenas"])
+    novo, mudou = _melhorar(
+        episodio, serie, _biblia(serie, arquivo.stem), _esquema(serie, por_cena + 2), modelo,
+        avisar, sem=arquivo.stem,
+    )
+    if not mudou:
+        raise SerieError("A versão nova não ficou melhor; o roteiro continua como estava.")
+    arquivo.with_suffix(".bak").write_text(original, encoding="utf-8")
+    arquivo.write_text(escrever_episodio(novo, serie), encoding="utf-8")
+    return arquivo
 
 
 _SISTEMA_ALONGAR = """Você é roteirista de uma série animada, em português do Brasil, e vai
@@ -1229,7 +1439,10 @@ Regras:
 """ + _FALA_DE_GENTE
 
 
-def alongar_com_llm(serie: Serie, ref: str, segundos: float = 0, modelo: str = "") -> Path:
+def alongar_com_llm(
+    serie: Serie, ref: str, segundos: float = 0, modelo: str = "",
+    avisar: Callable[[str], None] = lambda _t: None,
+) -> Path:
     """
     Escreve mais falas num episódio até o tempo pedido, sem mexer no que se vê.
 
@@ -1265,35 +1478,30 @@ def alongar_com_llm(serie: Serie, ref: str, segundos: float = 0, modelo: str = "
         f"{falas} falas no total, perto de {int(segundos * PALAVRAS_POR_SEGUNDO_DE_VIDEO)} "
         f"palavras ({segundos:.0f} segundos de vídeo). Hoje são {antes} falas.",
     ]
-    provedor = llm.com_formato_garantido()
-    if llm.na_maquina(provedor) and comfy.no_ar():
-        comfy.liberar()
     novas: list[list[dict]] = []
-    with llm.sem_ocupar_a_placa(provedor):
-        for _tentativa in range(2):
-            bruto = llm.chat_json(
-                system=_SISTEMA_ALONGAR, user="\n".join(pedido), modelo=modelo,
-                temperatura=0.8, schema=esquema, nome_schema="falas", p=provedor,
-            )
-            lista = bruto.get("cenas") if isinstance(bruto, dict) else None
-            tentativa = [
-                [
-                    {"quem": serie.falante(str(f.get("quem") or "")),
-                     "texto": " ".join(str(f.get("texto") or "").split())}
-                    for f in (c.get("falas") or []) if isinstance(f, dict)
-                ]
-                for c in (lista or []) if isinstance(c, dict)
+    for _tentativa in range(2):
+        bruto = _perguntar(
+            serie, _SISTEMA_ALONGAR, "\n".join(pedido), esquema, "falas", modelo, avisar, arquivo.stem,
+        )
+        lista = bruto.get("cenas") if isinstance(bruto, dict) else None
+        tentativa = [
+            [
+                {"quem": serie.falante(str(f.get("quem") or "")),
+                 "texto": " ".join(str(f.get("texto") or "").split())}
+                for f in (c.get("falas") or []) if isinstance(f, dict)
             ]
-            tentativa = [[f for f in c if f["quem"] and f["texto"]] for c in tentativa]
-            total = sum(map(len, tentativa))
-            if len(tentativa) == len(cenas) and all(tentativa) and total > sum(map(len, novas)):
-                novas = tentativa
-            if sum(map(len, novas)) >= falas * 0.7:
-                break
-            pedido.append(
-                f"A resposta anterior veio com {len(tentativa)} cena(s) e {total} fala(s). "
-                f"São {len(cenas)} cenas e {falas} falas."
-            )
+            for c in (lista or []) if isinstance(c, dict)
+        ]
+        tentativa = [[f for f in c if f["quem"] and f["texto"]] for c in tentativa]
+        total = sum(map(len, tentativa))
+        if len(tentativa) == len(cenas) and all(tentativa) and total > sum(map(len, novas)):
+            novas = tentativa
+        if sum(map(len, novas)) >= falas * 0.7:
+            break
+        pedido.append(
+            f"A resposta anterior veio com {len(tentativa)} cena(s) e {total} fala(s). "
+            f"São {len(cenas)} cenas e {falas} falas."
+        )
     if sum(map(len, novas)) <= antes:
         raise SerieError("O LLM não escreveu mais falas; tente de novo ou escreva à mão.")
     for cena_, linhas in zip(cenas, novas):
@@ -1767,7 +1975,7 @@ def _parser() -> argparse.ArgumentParser:
     c = sub.add_parser("vozes", help="lista as vozes instaladas")
     c.add_argument("--amostras", default="", help="pasta onde salvar um WAV de cada voz")
 
-    c = sub.add_parser("roteiro", help="o LLM local escreve o próximo episódio")
+    c = sub.add_parser("roteiro", help="escreve o próximo episódio (OpenCode grátis) e o melhora")
     c.add_argument("serie")
     c.add_argument("ideia", nargs="?", default="")
     c.add_argument("--segundos", type=float, default=45.0)
@@ -1798,6 +2006,11 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("serie")
     c.add_argument("episodio")
     c.add_argument("--duracao", required=True, help="tempo do vídeo: 1:00, 90 s, 2 min")
+    c.add_argument("--modelo", default="")
+
+    c = sub.add_parser("melhorar", help="deixa um episódio já escrito mais envolvente")
+    c.add_argument("serie")
+    c.add_argument("episodio")
     c.add_argument("--modelo", default="")
     return p
 
@@ -1868,7 +2081,7 @@ def _rodar(args: argparse.Namespace) -> None:
                 )
     elif args.comando == "roteiro":
         serie = Serie.abrir(args.serie)
-        destino = escrever_com_llm(serie, args.ideia, args.segundos, args.modelo)
+        destino = escrever_com_llm(serie, args.ideia, args.segundos, args.modelo, avisar=print)
         print(f"roteiro salvo em {destino}\nrevise e depois: produzir {serie.dados['id']} "
               f"{destino.stem}")
     elif args.comando == "ideia":
@@ -1893,8 +2106,13 @@ def _rodar(args: argparse.Namespace) -> None:
     elif args.comando == "alongar":
         serie = Serie.abrir(args.serie)
         definir_duracao(serie, args.episodio, args.duracao)
-        destino = alongar_com_llm(serie, args.episodio, modelo=args.modelo)
+        destino = alongar_com_llm(serie, args.episodio, modelo=args.modelo, avisar=print)
         print(f"mais falas em {destino} (antes: {destino.stem}.bak)")
+    elif args.comando == "melhorar":
+        destino = melhorar_com_llm(
+            Serie.abrir(args.serie), args.episodio, args.modelo, avisar=print,
+        )
+        print(f"roteiro melhorado em {destino} (antes: {destino.stem}.bak)")
     else:
         serie = Serie.abrir(args.serie)
         resumo = produzir(serie, args.episodio, render=not args.sem_render)
