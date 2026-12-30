@@ -523,8 +523,10 @@ def test_o_gerador_reserva_a_memoria_de_video_que_o_windows_ja_usa(monkeypatch):
     assert comfy.reserva_de_vram([]) == ["--reserve-vram", "7.3"]
     assert comfy.reserva_de_vram(["--reserve-vram", "2"]) == []
 
-    monkeypatch.setattr(comfy, "_placa_ocupada_gb", lambda: 0.9)
-    assert comfy.reserva_de_vram([]) == []
+    # placa quase vazia (ou sem medida): a folga da tela continua garantida
+    for ocupada in (0.0, 0.9):
+        monkeypatch.setattr(comfy, "_placa_ocupada_gb", lambda valor=ocupada: valor)
+        assert comfy.reserva_de_vram([]) == ["--reserve-vram", "3.0"]
     monkeypatch.setattr(comfy, "_placa_ocupada_gb", lambda: 12.0)
     assert comfy.reserva_de_vram([]) == ["--reserve-vram", "8.0"]
 
@@ -748,3 +750,17 @@ def test_placa_travada_reabre_o_gerador_e_tenta_de_novo(tmp_path, monkeypatch):
     monkeypatch.setattr(comfy, "reiniciar", lambda *a: False)  # o servidor não é do app
     with pytest.raises(comfy.ComfyError, match="CUDA"):
         comfy.rodar({}, tmp_path / "b.png")
+
+
+def test_por_cima_do_ombro_na_rua_nao_pede_parede_nem_movel():
+    loja = "a cozy small barbershop interior on a quiet street"
+    rua = "the sidewalk in front of a small barbershop, colorful low houses"
+    pedido = (
+        "Beyond, framed against the shelves and the window, the wall mirror out of frame. "
+        "The place from image 3, the same room, furniture and colors."
+    )
+
+    assert video_ia._na_rua(pedido, loja) == pedido
+    fora = video_ia._na_rua(pedido, rua)
+    assert "outdoors" in fora and "same outdoor place" in fora
+    assert not any(palavra in fora for palavra in ("shelves", "mirror", "furniture", "room"))

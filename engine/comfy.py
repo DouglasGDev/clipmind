@@ -30,6 +30,11 @@ PRAZO_GERACAO = 4 * 3600.0
 # Flags para Radeon no Windows: a memória pinada derruba a troca de modelos grandes
 # com `HostBuffer.read_file_slice failed` (ComfyUI issue 14250).
 FLAGS_PADRAO = ("--disable-auto-launch", "--disable-pinned-memory")
+# Reserva mínima para a tela do Windows. Vale para os pesos dos modelos; no pico do cálculo o
+# gerador ainda passa dela (medido em 2026-12-29: 16,2 de 17,1 GB em uso com 3 GB reservados).
+FOLGA_MINIMA_GB = 3.0
+# Traz o freio por temperatura (comfy_nos/nos) sem copiar nada para a pasta do ComfyUI.
+NOS_DO_COMFY = Path(__file__).resolve().parent / "comfy_nos" / "caminhos.yaml"
 
 
 _CANCELAR = threading.Event()
@@ -128,13 +133,25 @@ def reserva_de_vram(extras: list[str]) -> list[str]:
 
     Sem isso o modelo transborda para a RAM: na RX 9060 XT com 6,8 GB em uso, decodificar um
     plano passou de 10 min; reservando 7 GB o plano inteiro saiu em 6 min (2026-12-25).
+
+    A folga mínima vale mesmo com a placa vazia: a medida é só da subida, e a parte que desenha
+    a tela cresce depois.
     """
     if "--reserve-vram" in extras:  # quem passou a opção sabe o que quer
         return []
     ocupada = _placa_ocupada_gb()
-    if ocupada < 2.0:
+    return ["--reserve-vram", f"{min(max(ocupada + 0.5, FOLGA_MINIMA_GB), 8.0):.1f}"]
+
+
+def folga_no_pico(extras: list[str]) -> list[str]:
+    """Pede ao ComfyUI que mantenha 1 GB livre contando os outros programas, se ele souber."""
+    try:
+        opcoes = (pasta() / "comfy" / "cli_args.py").read_text(encoding="utf-8")
+    except OSError:
         return []
-    return ["--reserve-vram", f"{min(ocupada + 0.5, 8.0):.1f}"]
+    if "--vram-headroom" in extras or "--vram-headroom" not in opcoes:
+        return []
+    return ["--vram-headroom", "1.0"]
 
 
 # o servidor que este processo subiu: só ele pode ser derrubado e reaberto
@@ -189,7 +206,8 @@ def subir(avisar: Callable[[str], None] = lambda _t: None) -> None:
     with registro.open("ab") as log:
         processo = subprocess.Popen(
             [str(python), "main.py", "--listen", "127.0.0.1", "--port", str(porta),
-             *FLAGS_PADRAO, *reserva_de_vram(extras), *extras],
+             *FLAGS_PADRAO, *reserva_de_vram(extras), *folga_no_pico(extras),
+             "--extra-model-paths-config", str(NOS_DO_COMFY), *extras],
             cwd=str(pasta()), env=ambiente, stdout=log, stderr=subprocess.STDOUT, **opcoes,
         )
     limite = time.monotonic() + ESPERA_SUBIDA

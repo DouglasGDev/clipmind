@@ -32,7 +32,11 @@ Ao subir o servidor, o motor:
 
 - define `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1` e `MIOPEN_USER_DB_PATH`;
 - mede a memória de vídeo que outros programas já usam e passa `--reserve-vram`,
-  para o modelo não transbordar para a RAM;
+  para o modelo não transbordar para a RAM (no mínimo 3 GB), e pede 1 GB livre no pico
+  com `--vram-headroom`, quando o ComfyUI conhece a opção;
+- carrega o freio por temperatura (`engine/comfy_nos`), só para placa AMD no Windows: ele faz
+  pausas entre os blocos do modelo para segurar o ponto mais quente perto de 90 °C. A conta é
+  a mesma; só demora mais. `CLIPMIND_TEMPERATURA_ALVO` muda o alvo e `0` desliga;
 - grava o log em `ComfyUI/clipmind-servidor.log`.
 
 Flags extras vão em `CLIPMIND_COMFYUI_FLAGS`.

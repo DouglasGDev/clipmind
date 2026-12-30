@@ -1,0 +1,3 @@
+# Passado ao ComfyUI por engine/comfy.py; soma-se ao extra_model_paths.yaml de quem instalou.
+clipmind:
+    custom_nodes: nos

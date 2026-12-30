@@ -184,35 +184,45 @@ def normalizar(
     # primeira passada PREVÊ (output_i), não a diferença bruta de ganho — essa
     # o próprio loudnorm calcula a partir de measured_I.
     offset = lufs - primeira["output_lufs"]
-    cadeia = (
-        f"loudnorm=I={lufs}:TP={pico}:LRA={lra}"
-        f":measured_I={primeira['lufs']}:measured_TP={primeira['true_peak_dbtp']}"
-        f":measured_LRA={primeira['lra']}:measured_thresh={primeira['threshold']}"
-        f":offset={offset:.2f}:linear=true:print_format=summary"
-    )
-
     temporario = destino.with_name(destino.name + f".{os.getpid()}.eq.mp4")
-    args = [
-        "-y",
-        "-i",
-        str(origem.resolve()),
-        "-af",
-        cadeia,
-        "-c:v",
-        "copy",
-        "-c:a",
-        "aac",
-        "-b:a",
-        f"{bitrate_kbps}k",
-        "-ar",
-        str(amostragem),
-        "-movflags",
-        "+faststart",
-        str(temporario.resolve()),
-    ]
+
+    def aplicar(teto: float) -> dict:
+        cadeia = (
+            f"loudnorm=I={lufs}:TP={teto}:LRA={lra}"
+            f":measured_I={primeira['lufs']}:measured_TP={primeira['true_peak_dbtp']}"
+            f":measured_LRA={primeira['lra']}:measured_thresh={primeira['threshold']}"
+            f":offset={offset:.2f}:linear=true:print_format=summary"
+        )
+        _ffmpeg(
+            [
+                "-y",
+                "-i",
+                str(origem.resolve()),
+                "-af",
+                cadeia,
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                f"{bitrate_kbps}k",
+                "-ar",
+                str(amostragem),
+                "-movflags",
+                "+faststart",
+                str(temporario.resolve()),
+            ],
+            timeout=timeout,
+        )
+        return medir(temporario, timeout=timeout)
+
     try:
-        _ffmpeg(args, timeout=timeout)
-        final = medir(temporario, timeout=timeout)
+        final = aplicar(pico)
+        if final["true_peak_dbtp"] > PICO_TETO_DBTP:
+            # O AAC devolve parte do pico que o loudnorm cortou: um episódio saiu em -0,96
+            # com o alvo em -1,5. Baixar o alvo na medida do estouro resolve na segunda vez.
+            estouro = final["true_peak_dbtp"] - PICO_TETO_DBTP
+            final = aplicar(round(pico - estouro - 0.5, 2))
         if abs(final["lufs"] - lufs) > TOLERANCIA_LUFS:
             raise EntregaError(
                 f"A normalização parou em {final['lufs']:.1f} LUFS (alvo {lufs}). "

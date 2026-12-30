@@ -312,6 +312,27 @@ def test_normalizar_recusa_pico_acima_de_um_dbtp(mp4_baixo, tmp_path, monkeypatc
     assert not destino.exists()
 
 
+def test_normalizar_baixa_o_alvo_quando_o_pico_passa_do_teto(mp4_baixo, tmp_path, monkeypatch):
+    """Um episódio inteiro terminava em erro por 0,04 dB; a segunda tentativa pede um pico menor."""
+    cadeias: list[str] = []
+
+    def rodar(args, timeout):
+        cadeias.append(args[args.index("-af") + 1])
+        Path(args[-1]).write_bytes(b"mp4")
+        return ""
+
+    monkeypatch.setattr(dv, "medir", _medicoes(
+        {"lufs": -16.3}, {"lufs": -14.0, "true_peak_dbtp": -0.96}, {"lufs": -14.1, "true_peak_dbtp": -1.7},
+    ))
+    monkeypatch.setattr(dv, "_ffmpeg", rodar)
+    destino = tmp_path / "pico.mp4"
+    resultado = dv.normalizar(mp4_baixo, saida=destino)
+
+    assert [c.split("TP=")[1].split(":")[0] for c in cadeias] == ["-1.5", "-2.04"]
+    assert resultado["depois"]["true_peak_dbtp"] == -1.7
+    assert destino.exists()
+
+
 def test_normalizar_exige_o_arquivo(tmp_path):
     with pytest.raises(dv.EntregaError):
         dv.normalizar(tmp_path / "ausente.mp4", saida=tmp_path / "s.mp4")

@@ -200,6 +200,23 @@ def _lugar(imagem: int, cenario: str, cenarios: dict) -> str:
     )
 
 
+# o "por cima do ombro" foi escrito para a loja: na rua, "prateleiras" e "mesma sala"
+# desenhavam uma parede de casa atrás de quem fala
+_AR_LIVRE = re.compile(r"\b(street|sidewalk|square|outdoors?|park|garden|beach|yard)\b", re.I)
+_DENTRO = re.compile(r"\b(interior|inside|indoors?)\b", re.I)
+
+
+def _na_rua(pedido: str, descricao: str) -> str:
+    """O mesmo pedido, sem falar de parede e móvel quando o lugar é ao ar livre."""
+    if not _AR_LIVRE.search(descricao) or _DENTRO.search(descricao):
+        return pedido
+    return pedido.replace(
+        "framed against the shelves and the window, the wall mirror out of frame",
+        "standing outdoors in the open air, framed against the houses and the sky, no walls or "
+        "ceiling around them",
+    ).replace("the same room, furniture and colors", "the same outdoor place and colors")
+
+
 def _aderecos(primeira: int, ids: list, objetos: dict) -> str:
     """O pedido que põe cada objeto no quadro, apontando a imagem de referência dele."""
     return " ".join(
@@ -232,6 +249,9 @@ def _planos_de_dialogo(
                 parado=bool(cena.get("parado")),
             )
             onde = _lugar(len(t.visiveis) + 1, lugar, cenarios)
+            quadro = t.pedido_quadro
+            if t.tipo == "ombro":
+                onde, quadro = (_na_rua(p, cenarios.get(lugar, "")) for p in (onde, quadro))
             # no close só cabe o rosto: o objeto fica para os planos abertos
             usados = [] if t.tipo in ("Close", "Contra-plongée") else [
                 o for o in cena.get("objetos") or [] if o in (objetos or {})][:2]
@@ -240,7 +260,7 @@ def _planos_de_dialogo(
                 cena=numero,
                 segundos=segundos,
                 pedido_quadro=" ".join(filter(None, [
-                    t.pedido_quadro, onde, aderecos, f"{composicao}, {estilo}. No text.",
+                    quadro, onde, aderecos, f"{composicao}, {estilo}. No text.",
                 ])),
                 pedido_movimento=f"{t.pedido_movimento} Smooth natural motion, {estilo}.",
                 personagens=t.visiveis,
